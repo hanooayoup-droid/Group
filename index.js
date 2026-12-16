@@ -7,6 +7,14 @@ const {
 const fs = require('fs');
 require('dotenv').config();
 
+process.on('unhandledRejection', (err) => {
+    console.error('❌ Unhandled Rejection:', err);
+});
+
+process.on('uncaughtException', (err) => {
+    console.error('❌ Unhandled Exception:', err);
+});
+
 // ================= إعدادات السيرفر =================
 const CONFIG = {
     TOKEN: process.env.DISCORD_TOKEN || process.env.TOKEN,
@@ -73,7 +81,7 @@ const commands = [
 
     new SlashCommandBuilder()
         .setName('تسجيل-قروب-قديم')
-        .setDescription('ربط قروب موجود مسبقاً (مثل ناس لزيزة) بنظام البوت')
+        .setDescription('ربط قروب موجود مسبقاً بنظام البوت')
         .addStringOption(opt => opt.setName('name').setDescription('اسم القروب').setRequired(true))
         .addUserOption(opt => opt.setName('leader').setDescription('مدير القروب').setRequired(true))
         .addChannelOption(opt => opt.setName('chat').setDescription('روم الشات الحالي').setRequired(true))
@@ -131,15 +139,27 @@ const commands = [
         .addStringOption(opt => opt.setName('reason').setDescription('سبب الاستدعاء').setRequired(true))
 ].map(cmd => cmd.toJSON());
 
-// تسجيل الأوامر تلقائياً بدون الحاجة لـ CLIENT_ID أو GUILD_ID
+// تسجيل الأوامر فورياً داخل سيرفر البوت عند التشغيل
 client.once('ready', async () => {
     console.log(`✅ Logged in as ${client.user.tag}`);
     const rest = new REST({ version: '10' }).setToken(CONFIG.TOKEN);
     try {
-        await rest.put(Routes.applicationCommands(client.user.id), { body: commands });
-        console.log('✅ Slash commands registered automatically.');
+        const guild = client.guilds.cache.first();
+        if (guild) {
+            await rest.put(
+                Routes.applicationGuildCommands(client.user.id, guild.id),
+                { body: commands }
+            );
+            console.log(`✅ Slash commands registered instantly for: ${guild.name}`);
+        } else {
+            await rest.put(
+                Routes.applicationCommands(client.user.id),
+                { body: commands }
+            );
+            console.log('✅ Slash commands registered globally.');
+        }
     } catch (error) {
-        console.error('Error registering commands:', error);
+        console.error('❌ Error registering commands:', error);
     }
 });
 
@@ -309,7 +329,7 @@ client.on('interactionCreate', async interaction => {
 
             const embed = new EmbedBuilder()
                 .setColor('#1a1a1a')
-                .setTitle('نظام القروبات - Sudanship')
+                .setTitle('نظام القروبات')
                 .setDescription(
                     'مرحباً بك في بوابة القروبات الخاصة بالسيرفر.\n\n' +
                     '**طلب انضمام:** للتقديم على أحد القروبات المتاحة.\n' +
