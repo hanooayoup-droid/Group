@@ -7,27 +7,28 @@ const {
 const fs = require('fs');
 require('dotenv').config();
 
-// ================= إعدادات السيرفر (عدّل الآيديهات هنا) =================
+// ================= إعدادات السيرفر =================
 const CONFIG = {
-    TOKEN: process.env.TOKEN, // ضعه في Variables في Railway
-    CLIENT_ID: process.env.CLIENT_ID, // ID البوت في Railway
-    GUILD_ID: process.env.GUILD_ID, // ID السيرفر في Railway
+    TOKEN: process.env.DISCORD_TOKEN || process.env.TOKEN,
 
-    // أسماء الكاتيجوري (البوت سيبحث عنها بالاسم أو تقدر تحط الـ ID مباشرة)
+    // أسماء الكاتيجوري
     CAT_VOICE_NAME: 'ship groups',
     CAT_CHAT_NAME: 'group',
-    CAT_LEADERBOARD_NAME: 'leaderbored group', // تأكد من مطابقة الاسم أو حط الـ ID
-    CAT_TICKETS_NAME: 'tickets', // كاتيجوري فتح تذاكر إنشاء القروبات
+    CAT_LEADERBOARD_NAME: 'leaderbored group',
+    CAT_TICKETS_NAME: 'tickets',
 
-    // آيديهات الرتب الإدارية
-    ROLE_ADMINISTRATION: 'ID_رتبة_Administration', // التحكم الكامل في البوت
-    ROLE_HIGH_STAFF: 'ID_رتبة_High_Staff',         // استلام تذاكر إنشاء القروب
-    ROLE_MANAGEMENT: 'ID_رتبة_Management',         // استلام تذاكر إنشاء القروب
+    // رتب الأدمنستريتر (تُقرأ بالاسم مباشرة من السيرفر)
+    ADMIN_ROLE_NAMES: ['dev', 'right hand'],
 
-    // رومات اللوق والأخبار
-    CH_GROUP_NEWS: 'ID_روم_اخبار_القروبات',
-    CH_LEADERBOARD_LOGS: 'ID_روم_ليدربورد_الأساسي' // لمتابعة التفاعل
+    // آيديهات رتب الإدارة لتذاكر إنشاء القروب والاستدعاء (عدّلها لو حبيت)
+    ROLE_HIGH_STAFF: 'ID_رتبة_High_Staff',
+    ROLE_MANAGEMENT: 'ID_رتبة_Management'
 };
+
+if (!CONFIG.TOKEN) {
+    console.error('❌ Missing DISCORD_TOKEN (or TOKEN) environment variable.');
+    process.exit(1);
+}
 
 // ================= قاعدة البيانات المحلية =================
 const DB_FILE = './database.json';
@@ -52,9 +53,8 @@ const client = new Client({
     partials: [Partials.Channel, Partials.Message]
 });
 
-// ================= تعريف أوامر السلاش كوماند (معربة بالكامل) =================
+// ================= تعريف أوامر السلاش كوماند =================
 const commands = [
-    // 1. أوامر الإدارة العليا (Administration)
     new SlashCommandBuilder()
         .setName('creategroup')
         .setDescription('إنشاء قروب جديد متكامل (شات + فويس + ليدربورد)')
@@ -80,7 +80,6 @@ const commands = [
         .addChannelOption(opt => opt.setName('voice').setDescription('روم الفويس الحالي').setRequired(true))
         .addChannelOption(opt => opt.setName('leaderboard').setDescription('روم الليدربورد الحالي').setRequired(true)),
 
-    // 2. أوامر مدراء القروبات والنواب
     new SlashCommandBuilder()
         .setName('تغيير-اسم-القروب')
         .setDescription('[للمدير] تغيير اسم القروب والرومات الخاصة به')
@@ -132,19 +131,33 @@ const commands = [
         .addStringOption(opt => opt.setName('reason').setDescription('سبب الاستدعاء').setRequired(true))
 ].map(cmd => cmd.toJSON());
 
-// تسجيل الأوامر تلقائياً عند تشغيل البوت
+// تسجيل الأوامر تلقائياً بدون الحاجة لـ CLIENT_ID أو GUILD_ID
 client.once('ready', async () => {
     console.log(`✅ Logged in as ${client.user.tag}`);
     const rest = new REST({ version: '10' }).setToken(CONFIG.TOKEN);
     try {
-        await rest.put(Routes.applicationGuildCommands(CONFIG.CLIENT_ID, CONFIG.GUILD_ID), { body: commands });
-        console.log('✅ Slash commands registered successfully.');
+        await rest.put(Routes.applicationCommands(client.user.id), { body: commands });
+        console.log('✅ Slash commands registered automatically.');
     } catch (error) {
         console.error('Error registering commands:', error);
     }
 });
 
-// ================= دوال مساعدة للبحث عن قروب المستخدم =================
+// ================= دوال التحقق والصلاحيات =================
+function isAdmin(member) {
+    if (!member) return false;
+    if (member.permissions.has(PermissionsBitField.Flags.Administrator)) return true;
+    return member.roles.cache.some(role =>
+        CONFIG.ADMIN_ROLE_NAMES.some(targetName => role.name.trim().toLowerCase() === targetName.toLowerCase())
+    );
+}
+
+function getAdminRoleIds(guild) {
+    return guild.roles.cache
+        .filter(role => CONFIG.ADMIN_ROLE_NAMES.some(targetName => role.name.trim().toLowerCase() === targetName.toLowerCase()))
+        .map(role => role.id);
+}
+
 function getUserGroup(db, userId, role = 'any') {
     for (const [gName, gData] of Object.entries(db.groups)) {
         if (role === 'leader' && gData.leaderId === userId) return { name: gName, data: gData };
@@ -154,23 +167,17 @@ function getUserGroup(db, userId, role = 'any') {
     return null;
 }
 
-function isAdmin(member) {
-    return member.roles.cache.has(CONFIG.ROLE_ADMINISTRATION) || member.permissions.has(PermissionsBitField.Flags.Administrator);
-}
-
-// ================= التعامل مع التفاعلات (أوامر، أزرار، نماذج) =================
+// ================= التعامل مع التفاعلات =================
 client.on('interactionCreate', async interaction => {
     const db = loadDB();
     const guild = interaction.guild;
 
-    // ---------------- 1. أوامر السلاش ----------------
     if (interaction.isChatInputCommand()) {
         const { commandName } = interaction;
 
-        // --- أمر /creategroup (للـ Administration فقط) ---
         if (commandName === 'creategroup') {
             if (!isAdmin(interaction.member)) {
-                return interaction.reply({ content: 'هذا الأمر مخصص لرتبة Administration فقط.', ephemeral: true });
+                return interaction.reply({ content: 'هذا الأمر مخصص لرتبة dev و right hand والأدمنستريتر فقط.', ephemeral: true });
             }
 
             await interaction.deferReply({ ephemeral: true });
@@ -182,15 +189,17 @@ client.on('interactionCreate', async interaction => {
                 return interaction.editReply('يوجد قروب بهذا الاسم بالفعل.');
             }
 
-            // البحث عن الكاتيجوري
             const catVoice = guild.channels.cache.find(c => c.name.toLowerCase().includes(CONFIG.CAT_VOICE_NAME.toLowerCase()) && c.type === ChannelType.GuildCategory);
             const catChat = guild.channels.cache.find(c => c.name.toLowerCase() === CONFIG.CAT_CHAT_NAME.toLowerCase() && c.type === ChannelType.GuildCategory);
             const catLb = guild.channels.cache.find(c => c.name.toLowerCase().includes('leader') && c.name.toLowerCase().includes('group') && c.type === ChannelType.GuildCategory);
 
-            // إعداد الصلاحيات الأساسية (مخفي عن الجميع)
+            const adminRoleIds = getAdminRoleIds(guild);
             const baseOverwrites = [
                 { id: guild.id, deny: [PermissionsBitField.Flags.ViewChannel] },
-                { id: CONFIG.ROLE_ADMINISTRATION, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.ManageChannels] },
+                ...adminRoleIds.map(roleId => ({
+                    id: roleId,
+                    allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.ManageChannels]
+                })),
                 {
                     id: leader.id,
                     allow: [
@@ -220,7 +229,6 @@ client.on('interactionCreate', async interaction => {
                 });
             }
 
-            // إنشاء الرومات الثلاثة
             const chatChannel = await guild.channels.create({
                 name: `${groupName}・chat`,
                 type: ChannelType.GuildText,
@@ -245,7 +253,6 @@ client.on('interactionCreate', async interaction => {
                 ]
             });
 
-            // حفظ في قاعدة البيانات
             db.groups[groupName] = {
                 leaderId: leader.id,
                 deputyId: deputy ? deputy.id : null,
@@ -253,14 +260,13 @@ client.on('interactionCreate', async interaction => {
                 chatId: chatChannel.id,
                 voiceId: voiceChannel.id,
                 lbId: lbChannel.id,
-                stats: {} // لحفظ نقاط التفاعل
+                stats: {}
             };
             saveDB(db);
 
             await interaction.editReply(`تم إنشاء قروب **${groupName}** بنجاح وتعيين <@${leader.id}> مديراً له.`);
         }
 
-        // --- أمر /تسجيل-قروب-قديم (لربط ناس لزيزة وغيرها) ---
         if (commandName === 'تسجيل-قروب-قديم') {
             if (!isAdmin(interaction.member)) return interaction.reply({ content: 'غير مصرح لك.', ephemeral: true });
             const name = interaction.options.getString('name');
@@ -282,9 +288,8 @@ client.on('interactionCreate', async interaction => {
             return interaction.reply({ content: `تم ربط القروب القديم **${name}** بنظام البوت بنجاح.`, ephemeral: true });
         }
 
-        // --- أمر /حذف-قروب ---
         if (commandName === 'حذف-قروب') {
-            if (!isAdmin(interaction.member)) return interaction.reply({ content: 'هذا الأمر لرتبة Administration فقط.', ephemeral: true });
+            if (!isAdmin(interaction.member)) return interaction.reply({ content: 'هذا الأمر لرتبة dev و right hand والأدمنستريتر فقط.', ephemeral: true });
             const name = interaction.options.getString('name');
             const group = db.groups[name];
             if (!group) return interaction.reply({ content: 'لم يتم العثور على قروب بهذا الاسم.', ephemeral: true });
@@ -299,9 +304,8 @@ client.on('interactionCreate', async interaction => {
             return interaction.editReply(`تم حذف قروب **${name}** وروماته بالكامل.`);
         }
 
-        // --- أمر /لوحة-قروب (بدون ايموجي وأزرار سوداء Secondary) ---
         if (commandName === 'لوحة-قروب') {
-            if (!isAdmin(interaction.member)) return interaction.reply({ content: 'هذا الأمر لرتبة Administration فقط.', ephemeral: true });
+            if (!isAdmin(interaction.member)) return interaction.reply({ content: 'هذا الأمر لرتبة dev و right hand والأدمنستريتر فقط.', ephemeral: true });
 
             const embed = new EmbedBuilder()
                 .setColor('#1a1a1a')
@@ -317,7 +321,7 @@ client.on('interactionCreate', async interaction => {
                 new ButtonBuilder()
                     .setCustomId('btn_join_request')
                     .setLabel('طلب انضمام')
-                    .setStyle(ButtonStyle.Secondary), // اللون الأسود/الرمادي الداكن في ديسكورد
+                    .setStyle(ButtonStyle.Secondary),
                 new ButtonBuilder()
                     .setCustomId('btn_list_groups')
                     .setLabel('القروبات')
@@ -332,7 +336,6 @@ client.on('interactionCreate', async interaction => {
             return interaction.reply({ content: 'تم إرسال لوحة القروبات بنجاح.', ephemeral: true });
         }
 
-        // ================= أوامر مدير القروب والنائب =================
         if (commandName === 'تغيير-اسم-القروب') {
             const userGroup = getUserGroup(db, interaction.user.id, 'leader');
             if (!userGroup) return interaction.reply({ content: 'هذا الأمر متاح لمدير القروب فقط.', ephemeral: true });
@@ -439,7 +442,6 @@ client.on('interactionCreate', async interaction => {
             if (chatCh) await chatCh.permissionOverwrites.edit(target.id, { SendMessages: false });
             if (voiceCh) await voiceCh.permissionOverwrites.edit(target.id, { Connect: false, Speak: false });
 
-            // فك التايم اوت تلقائياً بعد انتهاء المدة
             setTimeout(async () => {
                 if (chatCh) await chatCh.permissionOverwrites.edit(target.id, { SendMessages: true }).catch(() => {});
                 if (voiceCh) await voiceCh.permissionOverwrites.edit(target.id, { Connect: true, Speak: true }).catch(() => {});
@@ -495,7 +497,6 @@ client.on('interactionCreate', async interaction => {
             if (!data.members.includes(deputy.id)) data.members.push(deputy.id);
             saveDB(db);
 
-            // إعطاء النائب صلاحيات الميوت والديفن والديسكونكت في الفويس فقط
             const voiceCh = guild.channels.cache.get(data.voiceId);
             if (voiceCh) {
                 await voiceCh.permissionOverwrites.edit(deputy.id, {
@@ -531,11 +532,9 @@ client.on('interactionCreate', async interaction => {
         }
     }
 
-    // ---------------- 2. التعامل مع الأزرار ----------------
     if (interaction.isButton()) {
         const { customId } = interaction;
 
-        // --- زر: القروبات ---
         if (customId === 'btn_list_groups') {
             const groupNames = Object.keys(db.groups);
             if (groupNames.length === 0) {
@@ -555,7 +554,6 @@ client.on('interactionCreate', async interaction => {
             return interaction.reply({ embeds: [embed], ephemeral: true });
         }
 
-        // --- زر: طلب انضمام (يفتح قائمة اختيار القروب أولاً ثم الفورم) ---
         if (customId === 'btn_join_request') {
             const groupNames = Object.keys(db.groups);
             if (groupNames.length === 0) {
@@ -577,10 +575,9 @@ client.on('interactionCreate', async interaction => {
             return interaction.reply({ content: 'حدد القروب المطلوب:', components: [row], ephemeral: true });
         }
 
-        // --- أزرار قبول أو رفض طلب الانضمام (للمدير والنائب فقط) ---
         if (customId.startsWith('accept_req_') || customId.startsWith('reject_req_')) {
             const parts = customId.split('_');
-            const action = parts[0]; // accept أو reject
+            const action = parts[0];
             const applicantId = parts[2];
             const groupName = parts.slice(3).join('_');
 
@@ -600,7 +597,6 @@ client.on('interactionCreate', async interaction => {
                     saveDB(db);
                 }
 
-                // فتح الرومات للعضو الجديد
                 for (const chId of [group.chatId, group.voiceId, group.lbId]) {
                     const ch = guild.channels.cache.get(chId);
                     if (ch) {
@@ -613,7 +609,6 @@ client.on('interactionCreate', async interaction => {
                     }
                 }
 
-                // محاولة إرسال رسالة في الخاص، وإذا مغلق يمنشنه في القروب
                 try {
                     await applicant.send(`تم موافقة على طلبك والانضمام الي قروب **${groupName}**`);
                 } catch (err) {
@@ -633,9 +628,9 @@ client.on('interactionCreate', async interaction => {
             }
         }
 
-        // --- زر: انشاء قروب (نظام التذاكر للإدارة) ---
         if (customId === 'btn_create_group_ticket') {
             const catTickets = guild.channels.cache.find(c => c.name.toLowerCase().includes('ticket') && c.type === ChannelType.GuildCategory);
+            const adminRoleIds = getAdminRoleIds(guild);
 
             const ticketChannel = await guild.channels.create({
                 name: `group-req-${interaction.user.username}`,
@@ -646,7 +641,10 @@ client.on('interactionCreate', async interaction => {
                     { id: interaction.user.id, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages] },
                     { id: CONFIG.ROLE_HIGH_STAFF, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages] },
                     { id: CONFIG.ROLE_MANAGEMENT, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages] },
-                    { id: CONFIG.ROLE_ADMINISTRATION, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages] }
+                    ...adminRoleIds.map(roleId => ({
+                        id: roleId,
+                        allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages]
+                    }))
                 ]
             });
 
@@ -679,7 +677,6 @@ client.on('interactionCreate', async interaction => {
             return interaction.reply({ content: `تم فتح تذكرتك بنجاح: <#${ticketChannel.id}>`, ephemeral: true });
         }
 
-        // --- أزرار التحكم بالتذكرة (استلام، اغلاق الصفحة، حذف) ---
         if (customId.startsWith('ticket_claim_')) {
             const isStaff = interaction.member.roles.cache.has(CONFIG.ROLE_HIGH_STAFF) ||
                             interaction.member.roles.cache.has(CONFIG.ROLE_MANAGEMENT) ||
@@ -691,7 +688,6 @@ client.on('interactionCreate', async interaction => {
 
         if (customId.startsWith('ticket_close_')) {
             const openerId = customId.split('_')[2];
-            // إخفاء الشات من العضو وإبقائه ظاهر للإدارة فقط
             await interaction.channel.permissionOverwrites.edit(openerId, { ViewChannel: false });
             await interaction.reply({ content: 'تم إغلاق الصفحة وإخفاء التذكرة عن العضو (ظاهرة للإدارة فقط).' });
         }
@@ -702,7 +698,6 @@ client.on('interactionCreate', async interaction => {
         }
     }
 
-    // ---------------- 3. القائمة المنسدلة وفتح نموذج الانضمام (Modal) ----------------
     if (interaction.isStringSelectMenu() && interaction.customId === 'select_group_to_join') {
         const selectedGroup = interaction.values[0];
 
@@ -751,7 +746,6 @@ client.on('interactionCreate', async interaction => {
         await interaction.showModal(modal);
     }
 
-    // ---------------- 4. استلام بيانات الفورم وإرسالها لشات القروب ----------------
     if (interaction.isModalSubmit() && interaction.customId.startsWith('modal_join_')) {
         const groupName = interaction.customId.replace('modal_join_', '');
         const group = db.groups[groupName];
