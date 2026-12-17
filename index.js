@@ -2,7 +2,7 @@ const {
     Client, GatewayIntentBits, Partials, EmbedBuilder, ActionRowBuilder,
     ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle,
     PermissionsBitField, ChannelType, StringSelectMenuBuilder, UserSelectMenuBuilder,
-    ChannelSelectMenuBuilder, AttachmentBuilder, REST, Routes, SlashCommandBuilder
+    AttachmentBuilder, REST, Routes, SlashCommandBuilder
 } = require('discord.js');
 const fs = require('fs');
 const path = require('path');
@@ -31,7 +31,7 @@ const CONFIG = {
     // رتب الأدمنستريتر (تُقرأ بالاسم مباشرة من السيرفر)
     ADMIN_ROLE_NAMES: ['dev', 'right hand'],
 
-    // آيديهات رتب الإدارة لتذاكر إنشاء القروب (عدّلها لو حبيت)
+    // آيديهات رتب الإدارة (عدّلها لو حبيت)
     ROLE_HIGH_STAFF: 'ID_رتبة_High_Staff',
     ROLE_MANAGEMENT: 'ID_رتبة_Management',
 
@@ -48,12 +48,19 @@ if (!CONFIG.TOKEN) {
 const DB_FILE = './database.json';
 function loadDB() {
     if (!fs.existsSync(DB_FILE)) {
-        fs.writeFileSync(DB_FILE, JSON.stringify({ groups: {}, jail: {}, globalLb: null }, null, 2));
+        fs.writeFileSync(DB_FILE, JSON.stringify({
+            groups: {},
+            jail: {},
+            globalLb: null,
+            groupReqLogChannelId: null,
+            visits: {}
+        }, null, 2));
     }
     const data = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
     if (!data.groups) data.groups = {};
     if (!data.jail) data.jail = {};
     if (!data.globalLb) data.globalLb = null;
+    if (!data.visits) data.visits = {};
     return data;
 }
 function saveDB(data) {
@@ -108,6 +115,7 @@ function calculateGroupScore(group) {
 const activeVoiceSessions = new Map(); // guildId:userId -> { groupName, joinedAt, lastTickAt }
 const pendingOldGroupDrafts = new Map(); // guildId:adminUserId -> { groupName, chatId, voiceId, lbId, step }
 const groupTimeoutTimers = new Map(); // guildId:groupName:userId -> timeoutHandle
+const groupVisitTimers = new Map(); // visitKey -> timeoutHandle
 
 // ================= فحص الروابط في شات القروب =================
 function hasServerInviteLink(text) {
@@ -145,6 +153,34 @@ function hasDisallowedExternalLink(text) {
     return false;
 }
 
+// ================= تحليل مدة الزيارة (بالأيام افتراضياً أو الساعات/الدقائق) =================
+function parseVisitDuration(rawText) {
+    const clean = (rawText || '').trim().toLowerCase();
+    const numMatch = clean.match(/(\d+(?:\.\d+)?)/);
+    if (!numMatch) return null;
+
+    const value = parseFloat(numMatch[1]);
+    if (!value || value <= 0) return null;
+
+    if (clean.includes('ساعة') || clean.includes('ساعه') || clean.includes('hour') || clean.endsWith('h')) {
+        return {
+            ms: Math.round(value * 60 * 60 * 1000),
+            label: `${value} ساعة`
+        };
+    }
+    if (clean.includes('دقيقة') || clean.includes('دقيقه') || clean.includes('min') || clean.endsWith('m')) {
+        return {
+            ms: Math.round(value * 60 * 1000),
+            label: `${value} دقيقة`
+        };
+    }
+
+    return {
+        ms: Math.round(value * 24 * 60 * 60 * 1000),
+        label: value === 1 ? '1 يوم' : `${value} أيام`
+    };
+}
+
 const client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
@@ -173,6 +209,10 @@ const slashCommands = [
     new SlashCommandBuilder()
         .setName('لوحة-قروب')
         .setDescription('ارسال لوحة القروبات التفاعلية'),
+
+    new SlashCommandBuilder()
+        .setName('لوق-قروب')
+        .setDescription('تحديد روم اللوق الخاص بطلبات انشاء القروبات'),
 
     new SlashCommandBuilder()
         .setName('قروب')
@@ -327,7 +367,34 @@ function resolveChannel(guild, arg) {
     return guild.channels.cache.find(c => c.name.toLowerCase() === lowered) || null;
 }
 
-// ================= تطبيق صلاحيات القروب للعضو والمدير والنائب =================
+// ================= تطبيق صلاحيات القروب (الشات لمدير القروب والأعضاء المضافين فقط) =================
+async function enforcePrivateGroupChannels(guild, groupData) {
+    const adminRoleIds = getAdminRoleIds(guild);
+    const allowedUsers = new Set([groupData.leaderId]);
+    if (groupData.deputyId) allowedUsers.add(groupData.deputyId);
+    for (const mId of (groupData.members || [])) allowedUsers.add(mId);
+
+    for (const chId of [groupData.chatId, groupData.voiceId, groupData.lbId]) {
+        const ch = guild.channels.cache.get(chId);
+        if (!ch || !ch.permissionOverwrites) continue;
+
+        await ch.permissionOverwrites.edit(guild.id, { ViewChannel: false }).catch(() => {});
+
+        for (const roleId of adminRoleIds) {
+            await ch.permissionOverwrites.edit(roleId, {
+                ViewChannel: true,
+                ManageChannels: true
+            }).catch(() => {});
+        }
+
+        for (const [owId, ow] of ch.permissionOverwrites.cache) {
+            if (ow.type === 1 && !allowedUsers.has(owId)) {
+                await ch.permissionOverwrites.delete(owId).catch(() => {});
+            }
+        }
+    }
+}
+
 async function applyMemberGroupPermissions(guild, groupData, userId) {
     const memberPerms = {
         ViewChannel: true,
@@ -359,6 +426,17 @@ async function applyMemberGroupPermissions(guild, groupData, userId) {
             ViewChannel: true,
             SendMessages: false
         }).catch(() => {});
+    }
+}
+
+async function removeMemberGroupPermissions(guild, groupData, userId) {
+    for (const chId of [groupData.chatId, groupData.voiceId, groupData.lbId]) {
+        const ch = guild.channels.cache.get(chId);
+        if (ch) await ch.permissionOverwrites.delete(userId).catch(() => {});
+    }
+    const memberObj = await guild.members.fetch(userId).catch(() => null);
+    if (memberObj && memberObj.voice && memberObj.voice.channelId === groupData.voiceId) {
+        await memberObj.voice.disconnect().catch(() => {});
     }
 }
 
@@ -394,16 +472,6 @@ async function applyVoiceModeratorPermissions(guild, groupData, userId) {
 async function applyGroupTimeout(guild, groupName, groupData, targetUserId, minutes) {
     const chatCh = guild.channels.cache.get(groupData.chatId);
     const voiceCh = guild.channels.cache.get(groupData.voiceId);
-
-    const lockPerms = {
-        SendMessages: false,
-        AttachFiles: false,
-        Speak: false,
-        Connect: false
-    };
-    if (PermissionsBitField.Flags.SendVoiceMessages) {
-        lockPerms.SendVoiceMessages = false;
-    }
 
     if (chatCh) {
         await chatCh.permissionOverwrites.edit(targetUserId, {
@@ -457,6 +525,60 @@ async function clearGroupTimeout(guild, groupName, groupData, targetUserId) {
     }
 }
 
+// ================= نظام زيارات القروب والطرد التلقائي عند انتهاء المدة =================
+async function expireGroupVisit(guild, visitKey, notifyChat = true) {
+    if (groupVisitTimers.has(visitKey)) {
+        clearTimeout(groupVisitTimers.get(visitKey));
+        groupVisitTimers.delete(visitKey);
+    }
+
+    const db = loadDB();
+    const visit = db.visits[visitKey];
+    if (!visit) return;
+
+    delete db.visits[visitKey];
+    const groupData = db.groups[visit.groupName];
+    if (groupData) {
+        const isPermanentMember = (groupData.members || []).includes(visit.visitorId);
+        if (!isPermanentMember) {
+            await removeMemberGroupPermissions(guild, groupData, visit.visitorId);
+        }
+        if (notifyChat && groupData.chatId) {
+            const chatCh = guild.channels.cache.get(groupData.chatId);
+            if (chatCh) {
+                await chatCh.send(
+                    `انتهت مدة زيارة <@${visit.visitorId}> (${visit.durationLabel}) لقروب **${visit.groupName}** وتم إخراجه تلقائياً من القروب.`
+                ).catch(() => {});
+            }
+        }
+    }
+    saveDB(db);
+}
+
+function scheduleGroupVisitExpiration(guild, visitKey, endsAt) {
+    if (groupVisitTimers.has(visitKey)) {
+        clearTimeout(groupVisitTimers.get(visitKey));
+    }
+    const remainingMs = Math.max(0, endsAt - Date.now());
+    const handle = setTimeout(async () => {
+        await expireGroupVisit(guild, visitKey, true);
+    }, remainingMs);
+    groupVisitTimers.set(visitKey, handle);
+}
+
+async function restoreAndCheckVisits(guild) {
+    const db = loadDB();
+    const now = Date.now();
+    for (const [visitKey, visit] of Object.entries(db.visits)) {
+        if (visit.guildId && visit.guildId !== guild.id) continue;
+        if (visit.endsAt <= now) {
+            await expireGroupVisit(guild, visitKey, true);
+        } else {
+            scheduleGroupVisitExpiration(guild, visitKey, visit.endsAt);
+        }
+    }
+}
+
 // ================= اللوحات (صورة وتحتها الأزرار فقط بدون إيمبد أو نصوص) =================
 function resolvePanelImage() {
     const candidates = [
@@ -485,21 +607,27 @@ function buildImageOnlyPanelMessage(components) {
 }
 
 function buildPublicGroupPanelPayload() {
-    const row = new ActionRowBuilder().addComponents(
+    const row1 = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId('btn_join_request')
             .setLabel('طلب انضمام')
             .setStyle(ButtonStyle.Secondary),
         new ButtonBuilder()
+            .setCustomId('btn_visit_group')
+            .setLabel('زيارة قروب')
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
             .setCustomId('btn_list_groups')
             .setLabel('القروبات')
-            .setStyle(ButtonStyle.Secondary),
+            .setStyle(ButtonStyle.Secondary)
+    );
+    const row2 = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId('btn_create_group_ticket')
             .setLabel('انشاء قروب')
             .setStyle(ButtonStyle.Secondary)
     );
-    return buildImageOnlyPanelMessage([row]);
+    return buildImageOnlyPanelMessage([row1, row2]);
 }
 
 function buildAdminGroupPanelPayload() {
@@ -640,24 +768,25 @@ function buildGroupLeaderboardEmbed(groupName, groupData) {
 
     const topText = topMembers.length
         ? topMembers.map((m, idx) =>
-            `${idx + 1}. <@${m.userId}> - ${m.points} نقطة (الرسائل: ${m.messages} | الفويس: ${m.voiceJoins} دخول / ${m.voiceMinutes}د)`
-        ).join('\n')
+            `**${idx + 1}.** <@${m.userId}> — **${m.points}** نقطة\n` +
+            `الرسائل: \`${m.messages}\` | دخول الفويس: \`${m.voiceJoins}\` | دقائق الفويس: \`${m.voiceMinutes}د\``
+        ).join('\n\n')
         : 'لا يوجد تفاعل مسجل بعد في هذا القروب.';
 
     return new EmbedBuilder()
-        .setColor('#141414')
-        .setTitle(`تقرير ليدربورد قروب: ${groupName}`)
+        .setColor('#18181b')
+        .setTitle(`ليدربورد قروب ${groupName}`)
         .setDescription(
-            `المدير: <@${groupData.leaderId}>${groupData.deputyId ? ` | النائب: <@${groupData.deputyId}>` : ''}\n` +
-            `إجمالي نقاط القروب: ${stats.score} نقطة`
+            `**المدير:** <@${groupData.leaderId}>${groupData.deputyId ? `  |  **النائب:** <@${groupData.deputyId}>` : ''}\n` +
+            `**إجمالي النقاط:** \`${stats.score}\` نقطة`
         )
         .addFields(
-            { name: 'عدد الرسائل', value: `${stats.totalMessages}`, inline: true },
-            { name: 'دخول الفويسات', value: `${stats.voiceJoins} مرة (${stats.voiceMinutes} دقيقة)`, inline: true },
-            { name: 'الأعضاء المتفاعلين', value: `${stats.activeCount} عضو`, inline: true },
-            { name: 'أبرز المتفاعلين في القروب', value: topText, inline: false }
+            { name: 'إجمالي الرسائل', value: `\`${stats.totalMessages}\``, inline: true },
+            { name: 'دخول الفويس', value: `\`${stats.voiceJoins}\` مرة (\`${stats.voiceMinutes}د\`)`, inline: true },
+            { name: 'الأعضاء المتفاعلون', value: `\`${stats.activeCount}\` عضو`, inline: true },
+            { name: 'أبرز المتفاعلين', value: topText, inline: false }
         )
-        .setFooter({ text: 'يتم التحديث تلقائيا كل دقيقتين' })
+        .setFooter({ text: 'يتم التحديث تلقائياً كل دقيقتين' })
         .setTimestamp();
 }
 
@@ -696,23 +825,24 @@ function buildTopGroupsLeaderboardEmbed(guild, db) {
 
     if (entries.length === 0) {
         return new EmbedBuilder()
-            .setColor('#141414')
-            .setTitle('ليدربورد القروبات')
-            .setDescription('لا توجد قروبات مسجلة حاليا.');
+            .setColor('#18181b')
+            .setTitle('ليدربورد القروبات العام')
+            .setDescription('لا توجد قروبات مسجلة حالياً.');
     }
 
     entries.sort((a, b) => b.stats.score - a.stats.score);
 
     const lines = entries.slice(0, 10).map((item, index) => (
-        `${index + 1}. ${item.name} - ${item.stats.score} نقطة (المدير: <@${item.data.leaderId}>)\n` +
-        `الرسائل: ${item.stats.totalMessages} | دخول الفويس: ${item.stats.voiceJoins} (${item.stats.voiceMinutes}د) | المتفاعلون: ${item.stats.activeCount}`
+        `**${index + 1}. ${item.name}** — **${item.stats.score}** نقطة\n` +
+        `المدير: <@${item.data.leaderId}> | الأعضاء: \`${item.data.members ? item.data.members.length : 1}\`\n` +
+        `الرسائل: \`${item.stats.totalMessages}\` | الفويس: \`${item.stats.voiceJoins}\` دخول (\`${item.stats.voiceMinutes}د\`) | المتفاعلون: \`${item.stats.activeCount}\``
     ));
 
     return new EmbedBuilder()
-        .setColor('#141414')
-        .setTitle(`ترتيب القروبات الأكثر تفاعلا - ${guild.name}`)
+        .setColor('#18181b')
+        .setTitle(`ترتيب القروبات الأكثر تفاعلاً — ${guild.name}`)
         .setDescription(lines.join('\n\n'))
-        .setFooter({ text: 'يتم التحديث تلقائيا كل دقيقتين' })
+        .setFooter({ text: 'يتم التحديث تلقائياً كل دقيقتين' })
         .setTimestamp();
 }
 
@@ -774,6 +904,7 @@ async function registerOldGroupFinal(guild, db, adminId, leaderId, draft) {
     saveDB(db);
     pendingOldGroupDrafts.delete(`${guild.id}:${adminId}`);
 
+    await enforcePrivateGroupChannels(guild, groupObj);
     await applyVoiceModeratorPermissions(guild, groupObj, leaderId);
     for (const mId of members) {
         if (mId !== leaderId) {
@@ -907,11 +1038,13 @@ client.once('clientReady', async () => {
     }
 
     for (const [, guild] of client.guilds.cache) {
+        await restoreAndCheckVisits(guild).catch(() => {});
         await syncAllLeaderboards(guild).catch(() => {});
     }
 
     setInterval(async () => {
         for (const [, guild] of client.guilds.cache) {
+            await restoreAndCheckVisits(guild).catch(() => {});
             await syncAllLeaderboards(guild).catch(() => {});
         }
     }, CONFIG.AUTO_SYNC_INTERVAL_MS);
@@ -1042,12 +1175,23 @@ client.on('messageCreate', async (message) => {
             'creategroup',
             'حذف-قروب', 'حذف_قروب',
             'لوحة-قروب', 'لوحة_قروب',
+            'لوق-قروب', 'لوق_قروب',
             'تسجيل-قروب-قديم', 'تسجيل_قروب_قديم'
         ];
         if (!adminCommands.includes(cmd)) return;
 
         if (!isAdmin(message.member)) {
             return message.reply('هذا الأمر مخصص لرتبة dev و right hand والأدمنستريتر فقط.');
+        }
+
+        if (cmd === 'لوق-قروب' || cmd === 'لوق_قروب') {
+            const targetCh = args[0] ? resolveChannel(guild, args[0]) : message.channel;
+            if (!targetCh || targetCh.type !== ChannelType.GuildText) {
+                return message.reply('الاستخدام الصحيح: !لوق-قروب [#الروم]');
+            }
+            db.groupReqLogChannelId = targetCh.id;
+            saveDB(db);
+            return message.reply(`تم تعيين <#${targetCh.id}> كروم لوق لطلبات إنشاء القروبات.`);
         }
 
         if (cmd === 'creategroup') {
@@ -1175,16 +1319,7 @@ client.on('messageCreate', async (message) => {
             if (data.deputyId === target.id) data.deputyId = null;
             saveDB(db);
 
-            for (const chId of [data.chatId, data.voiceId, data.lbId]) {
-                const ch = guild.channels.cache.get(chId);
-                if (ch) await ch.permissionOverwrites.delete(target.id).catch(() => {});
-            }
-
-            const memberObj = await guild.members.fetch(target.id).catch(() => null);
-            if (memberObj && memberObj.voice.channelId === data.voiceId) {
-                await memberObj.voice.disconnect().catch(() => {});
-            }
-
+            await removeMemberGroupPermissions(guild, data, target.id);
             return message.reply(`تم طرد <@${target.id}> من قروب ${oldName} وإخفاء الرومات عنه.`);
         }
 
@@ -1297,6 +1432,15 @@ client.on('interactionCreate', async interaction => {
             return;
         }
 
+        if (commandName === 'لوق-قروب') {
+            if (!isAdmin(interaction.member)) {
+                return interaction.reply({ content: 'هذا الأمر مخصص للإدارة فقط.', ephemeral: true });
+            }
+            db.groupReqLogChannelId = interaction.channel.id;
+            saveDB(db);
+            return interaction.reply({ content: `تم تعيين <#${interaction.channel.id}> كروم لوق لطلبات إنشاء القروبات.`, ephemeral: true });
+        }
+
         if (commandName === 'قروب') {
             if (!isAdmin(interaction.member)) {
                 return interaction.reply({ content: 'هذا الأمر مخصص لرتبة dev و right hand والأدمنستريتر فقط.', ephemeral: true });
@@ -1406,14 +1550,7 @@ client.on('interactionCreate', async interaction => {
             data.members = data.members.filter(id => id !== target.id);
             if (data.deputyId === target.id) data.deputyId = null;
             saveDB(db);
-            for (const chId of [data.chatId, data.voiceId, data.lbId]) {
-                const ch = guild.channels.cache.get(chId);
-                if (ch) await ch.permissionOverwrites.delete(target.id).catch(() => {});
-            }
-            const memberObj = await guild.members.fetch(target.id).catch(() => null);
-            if (memberObj && memberObj.voice.channelId === data.voiceId) {
-                await memberObj.voice.disconnect().catch(() => {});
-            }
+            await removeMemberGroupPermissions(guild, data, target.id);
             return interaction.reply({ content: `تم طرد <@${target.id}> من قروب ${oldName} وإخفاء الرومات عنه.` });
         }
 
@@ -1592,7 +1729,6 @@ client.on('interactionCreate', async interaction => {
             return interaction.reply({ embeds: [buildLeaderButtonsGuideEmbed()], ephemeral: true });
         }
 
-        // خيارات مدة التايم اوت أو فك التايم اوت لعضو القروب المختار
         if (customId.startsWith('mgr_to_set_') || customId.startsWith('mgr_to_clear_')) {
             const isClear = customId.startsWith('mgr_to_clear_');
             const restPart = customId.replace(isClear ? 'mgr_to_clear_' : 'mgr_to_set_', '');
@@ -1749,11 +1885,11 @@ client.on('interactionCreate', async interaction => {
             const listText = groupNames.map((gName, index) => {
                 const g = db.groups[gName];
                 const st = calculateGroupScore(g);
-                return `${index + 1}. ${gName} - ${st.score} نقطة\nالمدير: <@${g.leaderId}> | الأعضاء: ${g.members.length} | الرسائل: ${st.totalMessages}`;
+                return `${index + 1}. **${gName}** — **${st.score}** نقطة\nالمدير: <@${g.leaderId}> | الأعضاء: \`${g.members ? g.members.length : 1}\` | الرسائل: \`${st.totalMessages}\``;
             }).join('\n\n');
 
             const embed = new EmbedBuilder()
-                .setColor('#141414')
+                .setColor('#18181b')
                 .setTitle('قائمة القروبات المتاحة في السيرفر')
                 .setDescription(listText);
 
@@ -1781,36 +1917,110 @@ client.on('interactionCreate', async interaction => {
             return interaction.reply({ content: 'حدد القروب المطلوب:', components: [row], ephemeral: true });
         }
 
+        if (customId === 'btn_visit_group') {
+            const groupNames = Object.keys(db.groups);
+            if (groupNames.length === 0) {
+                return interaction.reply({ content: 'لا توجد قروبات متاحة للزيارة حالياً.', ephemeral: true });
+            }
+
+            const selectMenu = new StringSelectMenuBuilder()
+                .setCustomId('select_group_to_visit')
+                .setPlaceholder('اختر القروب الذي تريد زيارته')
+                .addOptions(
+                    groupNames.slice(0, 25).map(name => ({
+                        label: name,
+                        value: name,
+                        description: `إرسال طلب زيارة إلى قروب ${name}`
+                    }))
+                );
+
+            return interaction.reply({
+                content: 'اختر القروب المطلوب زيارته:',
+                components: [new ActionRowBuilder().addComponents(selectMenu)],
+                ephemeral: true
+            });
+        }
+
+        // زر انشاء قروب في البانل العام: يفتح مودال يكتب فيه العضو اسم اليوزر واسم القروب ويرسل للوق مع منشن العضو
         if (customId === 'btn_create_group_ticket') {
             const modal = new ModalBuilder()
-                .setCustomId('modal_ticket_create_group')
+                .setCustomId('modal_public_group_request')
                 .setTitle('طلب إنشاء قروب جديد');
+
+            const userInput = new TextInputBuilder()
+                .setCustomId('inp_req_username')
+                .setLabel('اسم اليوزر')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
 
             const groupNameInput = new TextInputBuilder()
                 .setCustomId('inp_req_group_name')
-                .setLabel('اسم القروب المطلوب')
+                .setLabel('اسم القروب')
                 .setStyle(TextInputStyle.Short)
                 .setRequired(true);
-
-            const leaderUserInput = new TextInputBuilder()
-                .setCustomId('inp_req_leader_user')
-                .setLabel('يوزر أو آيدي المدير')
-                .setStyle(TextInputStyle.Short)
-                .setRequired(true);
-
-            const notesInput = new TextInputBuilder()
-                .setCustomId('inp_req_notes')
-                .setLabel('تفاصيل إضافية (اختياري)')
-                .setStyle(TextInputStyle.Paragraph)
-                .setRequired(false);
 
             modal.addComponents(
-                new ActionRowBuilder().addComponents(groupNameInput),
-                new ActionRowBuilder().addComponents(leaderUserInput),
-                new ActionRowBuilder().addComponents(notesInput)
+                new ActionRowBuilder().addComponents(userInput),
+                new ActionRowBuilder().addComponents(groupNameInput)
             );
 
             return interaction.showModal(modal);
+        }
+
+        if (customId.startsWith('accept_visit_') || customId.startsWith('reject_visit_')) {
+            const isAccept = customId.startsWith('accept_visit_');
+            const parts = customId.split('_');
+            const visitorId = parts[2];
+            const durationMs = parseInt(parts[3], 10);
+            const groupName = parts.slice(4).join('_');
+
+            const group = db.groups[groupName];
+            if (!group) return interaction.reply({ content: 'هذا القروب لم يعد موجوداً.', ephemeral: true });
+
+            if (interaction.user.id !== group.leaderId && interaction.user.id !== group.deputyId && !isAdmin(interaction.member)) {
+                return interaction.reply({ content: 'فقط مدير القروب أو نائبه يمكنهم قبول أو رفض طلبات الزيارة.', ephemeral: true });
+            }
+
+            const visitor = await guild.members.fetch(visitorId).catch(() => null);
+            if (!visitor) return interaction.reply({ content: 'العضو غادر السيرفر.', ephemeral: true });
+
+            if (!isAccept) {
+                try {
+                    await visitor.send(`تم رفض طلب زيارتك لقروب **${groupName}**.`);
+                } catch (err) {}
+                return interaction.update({
+                    content: `تم رفض طلب زيارة <@${visitorId}> بواسطة <@${interaction.user.id}>.`,
+                    components: []
+                });
+            }
+
+            await applyMemberGroupPermissions(guild, group, visitorId);
+
+            const endsAt = Date.now() + durationMs;
+            const daysVal = durationMs / (24 * 60 * 60 * 1000);
+            const durationLabel = Number.isInteger(daysVal) && daysVal >= 1
+                ? (daysVal === 1 ? '1 يوم' : `${daysVal} أيام`)
+                : `${Math.max(1, Math.round(durationMs / 60000))} دقيقة`;
+
+            const visitKey = `${guild.id}:${groupName}:${visitorId}`;
+            db.visits[visitKey] = {
+                guildId: guild.id,
+                groupName,
+                visitorId,
+                durationLabel,
+                endsAt
+            };
+            saveDB(db);
+            scheduleGroupVisitExpiration(guild, visitKey, endsAt);
+
+            try {
+                await visitor.send(`تم قبول زيارتك لقروب **${groupName}** لمدة **${durationLabel}**، وسيتم إخراجك تلقائياً بعد انتهاء المدة.`);
+            } catch (err) {}
+
+            return interaction.update({
+                content: `تم قبول زيارة <@${visitorId}> لقروب **${groupName}** لمدة **${durationLabel}** (ينتهي <t:${Math.floor(endsAt / 1000)}:R>).`,
+                components: []
+            });
         }
 
         if (customId.startsWith('accept_req_') || customId.startsWith('reject_req_')) {
@@ -1854,26 +2064,6 @@ client.on('interactionCreate', async interaction => {
 
                 await interaction.update({ content: `تم رفض طلب <@${applicantId}> بواسطة <@${interaction.user.id}>.`, components: [] });
             }
-        }
-
-        if (customId.startsWith('ticket_claim_')) {
-            const isStaff = interaction.member.roles.cache.has(CONFIG.ROLE_HIGH_STAFF) ||
-                            interaction.member.roles.cache.has(CONFIG.ROLE_MANAGEMENT) ||
-                            isAdmin(interaction.member);
-            if (!isStaff) return interaction.reply({ content: 'هذا الزر للإدارة فقط.', ephemeral: true });
-
-            await interaction.reply({ content: `تم استلام التذكرة بواسطة الإداري <@${interaction.user.id}>.` });
-        }
-
-        if (customId.startsWith('ticket_close_')) {
-            const openerId = customId.split('_')[2];
-            await interaction.channel.permissionOverwrites.edit(openerId, { ViewChannel: false });
-            await interaction.reply({ content: 'تم إغلاق الصفحة وإخفاء التذكرة عن العضو.' });
-        }
-
-        if (customId === 'ticket_delete') {
-            await interaction.reply({ content: 'جاري حذف التذكرة خلال 3 ثوان...' });
-            setTimeout(() => interaction.channel.delete().catch(() => {}), 3000);
         }
     }
 
@@ -1971,14 +2161,7 @@ client.on('interactionCreate', async interaction => {
             if (group.deputyId === targetUser.id) group.deputyId = null;
             saveDB(db);
 
-            for (const chId of [group.chatId, group.voiceId, group.lbId]) {
-                const ch = guild.channels.cache.get(chId);
-                if (ch) await ch.permissionOverwrites.delete(targetUser.id).catch(() => {});
-            }
-            const memberObj = await guild.members.fetch(targetUser.id).catch(() => null);
-            if (memberObj && memberObj.voice.channelId === group.voiceId) {
-                await memberObj.voice.disconnect().catch(() => {});
-            }
+            await removeMemberGroupPermissions(guild, group, targetUser.id);
             return interaction.reply({ content: `تم طرد <@${targetUser.id}> من قروب ${groupName}.`, ephemeral: true });
         }
 
@@ -2050,6 +2233,22 @@ client.on('interactionCreate', async interaction => {
             delete db.groups[name];
             saveDB(db);
             return interaction.editReply(`تم حذف قروب ${name} وروماته بالكامل.`);
+        }
+
+        if (interaction.customId === 'select_group_to_visit') {
+            const selectedGroup = interaction.values[0];
+            const modal = new ModalBuilder()
+                .setCustomId(`modal_visit_${selectedGroup}`)
+                .setTitle(`طلب زيارة: ${selectedGroup}`);
+
+            const durationInput = new TextInputBuilder()
+                .setCustomId('inp_visit_duration')
+                .setLabel('مدة الزيارة (مثال: 1 يوم أو 7 أيام)')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
+
+            modal.addComponents(new ActionRowBuilder().addComponents(durationInput));
+            return interaction.showModal(modal);
         }
 
         if (interaction.customId.startsWith('mgr_select_timeout_target_')) {
@@ -2205,64 +2404,85 @@ client.on('interactionCreate', async interaction => {
             });
         }
 
-        if (interaction.customId === 'modal_ticket_create_group') {
+        if (interaction.customId === 'modal_public_group_request') {
             await interaction.deferReply({ ephemeral: true });
 
+            const reqUsername = interaction.fields.getTextInputValue('inp_req_username').trim();
             const reqGroupName = interaction.fields.getTextInputValue('inp_req_group_name').trim();
-            const reqLeaderRaw = interaction.fields.getTextInputValue('inp_req_leader_user').trim();
-            const reqNotes = interaction.fields.getTextInputValue('inp_req_notes').trim();
 
-            const catTickets = guild.channels.cache.find(c => c.name.toLowerCase().includes('ticket') && c.type === ChannelType.GuildCategory);
-            const adminRoleIds = getAdminRoleIds(guild);
+            const logChannelId = db.groupReqLogChannelId;
+            if (!logChannelId) {
+                return interaction.editReply('لم يتم تحديد روم اللوق بعد؛ استخدم الأمر `!لوق-قروب` داخل روم اللوق أولاً.');
+            }
 
-            const ticketChannel = await guild.channels.create({
-                name: `group-req-${interaction.user.username}`,
-                type: ChannelType.GuildText,
-                parent: catTickets ? catTickets.id : null,
-                permissionOverwrites: [
-                    { id: guild.id, deny: [PermissionsBitField.Flags.ViewChannel] },
-                    { id: interaction.user.id, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages] },
-                    { id: CONFIG.ROLE_HIGH_STAFF, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages] },
-                    { id: CONFIG.ROLE_MANAGEMENT, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages] },
-                    ...adminRoleIds.map(roleId => ({
-                        id: roleId,
-                        allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages]
-                    }))
-                ]
-            });
+            const logChannel = guild.channels.cache.get(logChannelId);
+            if (!logChannel || logChannel.type !== ChannelType.GuildText) {
+                return interaction.editReply('روم اللوق المحدد غير موجود حالياً.');
+            }
 
             const embed = new EmbedBuilder()
-                .setColor('#141414')
-                .setTitle('تذكرة طلب إنشاء قروب')
+                .setColor('#18181b')
+                .setTitle('طلب إنشاء قروب جديد')
                 .setDescription(`مقدم الطلب: <@${interaction.user.id}>`)
                 .addFields(
+                    { name: 'اسم اليوزر المدخل', value: reqUsername || interaction.user.username, inline: true },
                     { name: 'اسم القروب المطلوب', value: reqGroupName || 'غير محدد', inline: true },
-                    { name: 'المدير المطلوب', value: reqLeaderRaw || 'غير محدد', inline: true },
-                    { name: 'ملاحظات', value: reqNotes || 'لا توجد ملاحظات', inline: false }
-                );
+                    { name: 'الحالة', value: 'بانتظار مراجعة الإدارة للإنشاء أو الرفض', inline: false }
+                )
+                .setTimestamp();
+
+            await logChannel.send({
+                content: `<@${interaction.user.id}>`,
+                embeds: [embed]
+            });
+
+            return interaction.editReply('تم إرسال طلب إنشاء القروب إلى روم اللوق بنجاح.');
+        }
+
+        if (interaction.customId.startsWith('modal_visit_')) {
+            const groupName = interaction.customId.replace('modal_visit_', '');
+            const group = db.groups[groupName];
+            if (!group) {
+                return interaction.reply({ content: 'هذا القروب لم يعد موجوداً.', ephemeral: true });
+            }
+
+            const rawDuration = interaction.fields.getTextInputValue('inp_visit_duration').trim();
+            const parsed = parseVisitDuration(rawDuration);
+            if (!parsed) {
+                return interaction.reply({ content: 'يرجى إدخال مدة صحيحة للزيارة (مثال: 1 يوم أو 7 أيام).', ephemeral: true });
+            }
+
+            const embed = new EmbedBuilder()
+                .setColor('#18181b')
+                .setTitle(`طلب زيارة لقروب ${groupName}`)
+                .setDescription(`العضو <@${interaction.user.id}> طلب أن يأتي زيارة لقروبك.`)
+                .addFields(
+                    { name: 'العضو', value: `<@${interaction.user.id}>`, inline: true },
+                    { name: 'مدة الزيارة', value: parsed.label, inline: true }
+                )
+                .setTimestamp();
 
             const row = new ActionRowBuilder().addComponents(
                 new ButtonBuilder()
-                    .setCustomId(`ticket_claim_${interaction.user.id}`)
-                    .setLabel('استلام')
+                    .setCustomId(`accept_visit_${interaction.user.id}_${parsed.ms}_${groupName}`)
+                    .setLabel('تاكيد')
                     .setStyle(ButtonStyle.Secondary),
                 new ButtonBuilder()
-                    .setCustomId(`ticket_close_${interaction.user.id}`)
-                    .setLabel('اغلاق الصفحة')
-                    .setStyle(ButtonStyle.Secondary),
-                new ButtonBuilder()
-                    .setCustomId('ticket_delete')
-                    .setLabel('حذف')
+                    .setCustomId(`reject_visit_${interaction.user.id}_${parsed.ms}_${groupName}`)
+                    .setLabel('رفض')
                     .setStyle(ButtonStyle.Secondary)
             );
 
-            await ticketChannel.send({
-                content: `<@&${CONFIG.ROLE_HIGH_STAFF}> <@&${CONFIG.ROLE_MANAGEMENT}> | <@${interaction.user.id}>`,
-                embeds: [embed],
-                components: [row]
-            });
+            const chatCh = guild.channels.cache.get(group.chatId);
+            if (chatCh) {
+                const mentions = `<@${group.leaderId}> ${group.deputyId ? `<@${group.deputyId}>` : ''}`;
+                await chatCh.send({ content: mentions, embeds: [embed], components: [row] });
+            }
 
-            return interaction.editReply(`تم فتح تذكرتك بنجاح: <#${ticketChannel.id}>`);
+            return interaction.reply({
+                content: `تم إرسال طلب زيارتك لقروب **${groupName}** لمدة **${parsed.label}**.`,
+                ephemeral: true
+            });
         }
 
         if (interaction.customId.startsWith('mgr_modal_rename_')) {
@@ -2302,7 +2522,7 @@ client.on('interactionCreate', async interaction => {
             const source = interaction.fields.getTextInputValue('inp_source');
 
             const embed = new EmbedBuilder()
-                .setColor('#141414')
+                .setColor('#18181b')
                 .setTitle(`طلب انضمام جديد إلى قروب ${groupName}`)
                 .setDescription(`مقدم الطلب: <@${interaction.user.id}>`)
                 .addFields(
