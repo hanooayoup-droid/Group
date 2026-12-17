@@ -153,33 +153,22 @@ function hasDisallowedExternalLink(text) {
     return false;
 }
 
-// ================= تحليل مدة الزيارة (بالأيام افتراضياً أو الساعات/الدقائق) =================
-function parseVisitDuration(rawText) {
-    const clean = (rawText || '').trim().toLowerCase();
-    const numMatch = clean.match(/(\d+(?:\.\d+)?)/);
-    if (!numMatch) return null;
+// ================= خيارات مدد الزيارة والتايم اوت =================
+const VISIT_DURATION_OPTIONS = [
+    { label: '1 يوم', value: '1d', ms: 1 * 24 * 60 * 60 * 1000, description: 'زيارة لمدة يوم واحد وينتهي تلقائياً' },
+    { label: '3 أيام', value: '3d', ms: 3 * 24 * 60 * 60 * 1000, description: 'زيارة لمدة 3 أيام وينتهي تلقائياً' },
+    { label: '7 أيام', value: '7d', ms: 7 * 24 * 60 * 60 * 1000, description: 'زيارة لمدة 7 أيام وينتهي تلقائياً' },
+    { label: '14 يوم', value: '14d', ms: 14 * 24 * 60 * 60 * 1000, description: 'زيارة لمدة 14 يوماً وينتهي تلقائياً' },
+    { label: '30 يوم', value: '30d', ms: 30 * 24 * 60 * 60 * 1000, description: 'زيارة لمدة 30 يوماً وينتهي تلقائياً' }
+];
 
-    const value = parseFloat(numMatch[1]);
-    if (!value || value <= 0) return null;
-
-    if (clean.includes('ساعة') || clean.includes('ساعه') || clean.includes('hour') || clean.endsWith('h')) {
-        return {
-            ms: Math.round(value * 60 * 60 * 1000),
-            label: `${value} ساعة`
-        };
-    }
-    if (clean.includes('دقيقة') || clean.includes('دقيقه') || clean.includes('min') || clean.endsWith('m')) {
-        return {
-            ms: Math.round(value * 60 * 1000),
-            label: `${value} دقيقة`
-        };
-    }
-
-    return {
-        ms: Math.round(value * 24 * 60 * 60 * 1000),
-        label: value === 1 ? '1 يوم' : `${value} أيام`
-    };
-}
+const TIMEOUT_DURATION_OPTIONS = [
+    { label: '5 دقائق', value: '5', minutes: 5, description: 'تايم اوت داخل القروب لمدة 5 دقائق' },
+    { label: '15 دقيقة', value: '15', minutes: 15, description: 'تايم اوت داخل القروب لمدة 15 دقيقة' },
+    { label: '30 دقيقة', value: '30', minutes: 30, description: 'تايم اوت داخل القروب لمدة 30 دقيقة' },
+    { label: '60 دقيقة (ساعة)', value: '60', minutes: 60, description: 'تايم اوت داخل القروب لمدة ساعة' },
+    { label: '120 دقيقة (ساعتان)', value: '120', minutes: 120, description: 'تايم اوت داخل القروب لمدة ساعتين' }
+];
 
 const client = new Client({
     intents: [
@@ -1729,9 +1718,8 @@ client.on('interactionCreate', async interaction => {
             return interaction.reply({ embeds: [buildLeaderButtonsGuideEmbed()], ephemeral: true });
         }
 
-        if (customId.startsWith('mgr_to_set_') || customId.startsWith('mgr_to_clear_')) {
-            const isClear = customId.startsWith('mgr_to_clear_');
-            const restPart = customId.replace(isClear ? 'mgr_to_clear_' : 'mgr_to_set_', '');
+        if (customId.startsWith('mgr_to_clear_')) {
+            const restPart = customId.replace('mgr_to_clear_', '');
             const parts = restPart.split('_');
             const targetUserId = parts[0];
             const groupName = parts.slice(1).join('_');
@@ -1741,26 +1729,11 @@ client.on('interactionCreate', async interaction => {
                 return interaction.reply({ content: 'القروب غير موجود.', ephemeral: true });
             }
 
-            if (isClear) {
-                await clearGroupTimeout(guild, groupName, groupData, targetUserId);
-                return interaction.reply({
-                    content: `تم فك التايم اوت عن <@${targetUserId}> داخل قروب **${groupName}**.`,
-                    ephemeral: true
-                });
-            }
-
-            const modal = new ModalBuilder()
-                .setCustomId(`mgr_modal_to_mins_${groupName}_${targetUserId}`)
-                .setTitle('مدة التايم اوت داخل القروب');
-
-            const minsInput = new TextInputBuilder()
-                .setCustomId('inp_timeout_minutes')
-                .setLabel('المدة بالدقائق (مثال: 10)')
-                .setStyle(TextInputStyle.Short)
-                .setRequired(true);
-
-            modal.addComponents(new ActionRowBuilder().addComponents(minsInput));
-            return interaction.showModal(modal);
+            await clearGroupTimeout(guild, groupName, groupData, targetUserId);
+            return interaction.reply({
+                content: `تم فك التايم اوت عن <@${targetUserId}> داخل قروب **${groupName}**.`,
+                ephemeral: true
+            });
         }
 
         if (customId.startsWith('mgr_btn_')) {
@@ -1917,6 +1890,7 @@ client.on('interactionCreate', async interaction => {
             return interaction.reply({ content: 'حدد القروب المطلوب:', components: [row], ephemeral: true });
         }
 
+        // زر زيارة قروب: يفتح قائمة اختيار القروب أولاً، ثم قائمة اختيار المدة
         if (customId === 'btn_visit_group') {
             const groupNames = Object.keys(db.groups);
             if (groupNames.length === 0) {
@@ -1930,7 +1904,7 @@ client.on('interactionCreate', async interaction => {
                     groupNames.slice(0, 25).map(name => ({
                         label: name,
                         value: name,
-                        description: `إرسال طلب زيارة إلى قروب ${name}`
+                        description: `اختيار قروب ${name} لتحديد مدة الزيارة`
                     }))
                 );
 
@@ -1941,7 +1915,6 @@ client.on('interactionCreate', async interaction => {
             });
         }
 
-        // زر انشاء قروب في البانل العام: يفتح مودال يكتب فيه العضو اسم اليوزر واسم القروب ويرسل للوق مع منشن العضو
         if (customId === 'btn_create_group_ticket') {
             const modal = new ModalBuilder()
                 .setCustomId('modal_public_group_request')
@@ -2235,40 +2208,126 @@ client.on('interactionCreate', async interaction => {
             return interaction.editReply(`تم حذف قروب ${name} وروماته بالكامل.`);
         }
 
+        // اختيار القروب للزيارة ثم فتح قائمة اختيار المدة
         if (interaction.customId === 'select_group_to_visit') {
             const selectedGroup = interaction.values[0];
-            const modal = new ModalBuilder()
-                .setCustomId(`modal_visit_${selectedGroup}`)
-                .setTitle(`طلب زيارة: ${selectedGroup}`);
+            const durationMenu = new StringSelectMenuBuilder()
+                .setCustomId(`select_visit_duration_${selectedGroup}`)
+                .setPlaceholder('اختر مدة الزيارة')
+                .addOptions(
+                    VISIT_DURATION_OPTIONS.map(opt => ({
+                        label: opt.label,
+                        value: opt.value,
+                        description: opt.description
+                    }))
+                );
 
-            const durationInput = new TextInputBuilder()
-                .setCustomId('inp_visit_duration')
-                .setLabel('مدة الزيارة (مثال: 1 يوم أو 7 أيام)')
-                .setStyle(TextInputStyle.Short)
-                .setRequired(true);
-
-            modal.addComponents(new ActionRowBuilder().addComponents(durationInput));
-            return interaction.showModal(modal);
+            return interaction.reply({
+                content: `القروب المختار: **${selectedGroup}** — حدد مدة الزيارة من القائمة:`,
+                components: [new ActionRowBuilder().addComponents(durationMenu)],
+                ephemeral: true
+            });
         }
 
+        // إرسال طلب الزيارة للقروب بعد اختيار المدة من القائمة
+        if (interaction.customId.startsWith('select_visit_duration_')) {
+            const groupName = interaction.customId.replace('select_visit_duration_', '');
+            const group = db.groups[groupName];
+            if (!group) {
+                return interaction.reply({ content: 'هذا القروب لم يعد موجوداً.', ephemeral: true });
+            }
+
+            const chosenValue = interaction.values[0];
+            const chosenOpt = VISIT_DURATION_OPTIONS.find(o => o.value === chosenValue);
+            if (!chosenOpt) {
+                return interaction.reply({ content: 'مدة الزيارة غير صالحة.', ephemeral: true });
+            }
+
+            const embed = new EmbedBuilder()
+                .setColor('#18181b')
+                .setTitle(`طلب زيارة لقروب ${groupName}`)
+                .setDescription(`العضو <@${interaction.user.id}> طلب أن يأتي زيارة لقروبك.`)
+                .addFields(
+                    { name: 'العضو', value: `<@${interaction.user.id}>`, inline: true },
+                    { name: 'مدة الزيارة', value: chosenOpt.label, inline: true }
+                )
+                .setTimestamp();
+
+            const row = new ActionRowBuilder().addComponents(
+                new ButtonBuilder()
+                    .setCustomId(`accept_visit_${interaction.user.id}_${chosenOpt.ms}_${groupName}`)
+                    .setLabel('تاكيد')
+                    .setStyle(ButtonStyle.Secondary),
+                new ButtonBuilder()
+                    .setCustomId(`reject_visit_${interaction.user.id}_${chosenOpt.ms}_${groupName}`)
+                    .setLabel('رفض')
+                    .setStyle(ButtonStyle.Secondary)
+            );
+
+            const chatCh = guild.channels.cache.get(group.chatId);
+            if (chatCh) {
+                const mentions = `<@${group.leaderId}> ${group.deputyId ? `<@${group.deputyId}>` : ''}`;
+                await chatCh.send({ content: mentions, embeds: [embed], components: [row] });
+            }
+
+            return interaction.reply({
+                content: `تم إرسال طلب زيارتك لقروب **${groupName}** لمدة **${chosenOpt.label}**.`,
+                ephemeral: true
+            });
+        }
+
+        // اختيار العضو من القروب لفتح قائمة تحديد مدة التايم اوت أو فكه
         if (interaction.customId.startsWith('mgr_select_timeout_target_')) {
             const groupName = interaction.customId.replace('mgr_select_timeout_target_', '');
             const targetUserId = interaction.values[0];
 
-            const row = new ActionRowBuilder().addComponents(
-                new ButtonBuilder()
-                    .setCustomId(`mgr_to_set_${targetUserId}_${groupName}`)
-                    .setLabel('تحديد مدة التايم اوت')
-                    .setStyle(ButtonStyle.Secondary),
-                new ButtonBuilder()
-                    .setCustomId(`mgr_to_clear_${targetUserId}_${groupName}`)
-                    .setLabel('فك تايم اوت')
-                    .setStyle(ButtonStyle.Secondary)
-            );
+            const durationMenu = new StringSelectMenuBuilder()
+                .setCustomId(`mgr_select_timeout_mins_${groupName}_${targetUserId}`)
+                .setPlaceholder('اختر مدة التايم اوت داخل القروب')
+                .addOptions(
+                    TIMEOUT_DURATION_OPTIONS.map(opt => ({
+                        label: opt.label,
+                        value: opt.value,
+                        description: opt.description
+                    }))
+                );
+
+            const clearBtn = new ButtonBuilder()
+                .setCustomId(`mgr_to_clear_${targetUserId}_${groupName}`)
+                .setLabel('فك تايم اوت')
+                .setStyle(ButtonStyle.Secondary);
 
             return interaction.reply({
-                content: `العضو المحدد: <@${targetUserId}> داخل قروب **${groupName}**. اختر الإجراء:`,
-                components: [row],
+                content: `العضو المحدد: <@${targetUserId}> داخل قروب **${groupName}** — اختر المدة من القائمة أو اضغط فك تايم اوت:`,
+                components: [
+                    new ActionRowBuilder().addComponents(durationMenu),
+                    new ActionRowBuilder().addComponents(clearBtn)
+                ],
+                ephemeral: true
+            });
+        }
+
+        // تطبيق التايم اوت للمدة المختارة من القائمة
+        if (interaction.customId.startsWith('mgr_select_timeout_mins_')) {
+            const restPart = interaction.customId.replace('mgr_select_timeout_mins_', '');
+            const parts = restPart.split('_');
+            const targetUserId = parts[parts.length - 1];
+            const groupName = parts.slice(0, -1).join('_');
+            const groupData = db.groups[groupName];
+
+            if (!groupData) {
+                return interaction.reply({ content: 'القروب غير موجود.', ephemeral: true });
+            }
+
+            const chosenMins = parseInt(interaction.values[0], 10);
+            const chosenOpt = TIMEOUT_DURATION_OPTIONS.find(o => o.minutes === chosenMins);
+            if (!chosenOpt) {
+                return interaction.reply({ content: 'مدة التايم اوت غير صالحة.', ephemeral: true });
+            }
+
+            await applyGroupTimeout(guild, groupName, groupData, targetUserId, chosenOpt.minutes);
+            return interaction.reply({
+                content: `تم تطبيق تايم اوت على <@${targetUserId}> داخل قروب **${groupName}** فقط لمدة **${chosenOpt.label}**.`,
                 ephemeral: true
             });
         }
@@ -2380,30 +2439,6 @@ client.on('interactionCreate', async interaction => {
             });
         }
 
-        if (interaction.customId.startsWith('mgr_modal_to_mins_')) {
-            const restPart = interaction.customId.replace('mgr_modal_to_mins_', '');
-            const parts = restPart.split('_');
-            const targetUserId = parts[parts.length - 1];
-            const groupName = parts.slice(0, -1).join('_');
-            const groupData = db.groups[groupName];
-
-            if (!groupData) {
-                return interaction.reply({ content: 'القروب غير موجود.', ephemeral: true });
-            }
-
-            const minsRaw = interaction.fields.getTextInputValue('inp_timeout_minutes').trim();
-            const minutes = parseInt(minsRaw, 10);
-            if (!minutes || minutes <= 0) {
-                return interaction.reply({ content: 'يرجى إدخال رقم صحيح للمدة بالدقائق.', ephemeral: true });
-            }
-
-            await applyGroupTimeout(guild, groupName, groupData, targetUserId, minutes);
-            return interaction.reply({
-                content: `تم تطبيق تايم اوت على <@${targetUserId}> داخل قروب **${groupName}** فقط لمدة ${minutes} دقيقة.`,
-                ephemeral: true
-            });
-        }
-
         if (interaction.customId === 'modal_public_group_request') {
             await interaction.deferReply({ ephemeral: true });
 
@@ -2437,52 +2472,6 @@ client.on('interactionCreate', async interaction => {
             });
 
             return interaction.editReply('تم إرسال طلب إنشاء القروب إلى روم اللوق بنجاح.');
-        }
-
-        if (interaction.customId.startsWith('modal_visit_')) {
-            const groupName = interaction.customId.replace('modal_visit_', '');
-            const group = db.groups[groupName];
-            if (!group) {
-                return interaction.reply({ content: 'هذا القروب لم يعد موجوداً.', ephemeral: true });
-            }
-
-            const rawDuration = interaction.fields.getTextInputValue('inp_visit_duration').trim();
-            const parsed = parseVisitDuration(rawDuration);
-            if (!parsed) {
-                return interaction.reply({ content: 'يرجى إدخال مدة صحيحة للزيارة (مثال: 1 يوم أو 7 أيام).', ephemeral: true });
-            }
-
-            const embed = new EmbedBuilder()
-                .setColor('#18181b')
-                .setTitle(`طلب زيارة لقروب ${groupName}`)
-                .setDescription(`العضو <@${interaction.user.id}> طلب أن يأتي زيارة لقروبك.`)
-                .addFields(
-                    { name: 'العضو', value: `<@${interaction.user.id}>`, inline: true },
-                    { name: 'مدة الزيارة', value: parsed.label, inline: true }
-                )
-                .setTimestamp();
-
-            const row = new ActionRowBuilder().addComponents(
-                new ButtonBuilder()
-                    .setCustomId(`accept_visit_${interaction.user.id}_${parsed.ms}_${groupName}`)
-                    .setLabel('تاكيد')
-                    .setStyle(ButtonStyle.Secondary),
-                new ButtonBuilder()
-                    .setCustomId(`reject_visit_${interaction.user.id}_${parsed.ms}_${groupName}`)
-                    .setLabel('رفض')
-                    .setStyle(ButtonStyle.Secondary)
-            );
-
-            const chatCh = guild.channels.cache.get(group.chatId);
-            if (chatCh) {
-                const mentions = `<@${group.leaderId}> ${group.deputyId ? `<@${group.deputyId}>` : ''}`;
-                await chatCh.send({ content: mentions, embeds: [embed], components: [row] });
-            }
-
-            return interaction.reply({
-                content: `تم إرسال طلب زيارتك لقروب **${groupName}** لمدة **${parsed.label}**.`,
-                ephemeral: true
-            });
         }
 
         if (interaction.customId.startsWith('mgr_modal_rename_')) {
