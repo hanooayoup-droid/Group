@@ -2,7 +2,7 @@ const {
     Client, GatewayIntentBits, Partials, EmbedBuilder, ActionRowBuilder,
     ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle,
     PermissionsBitField, ChannelType, StringSelectMenuBuilder, UserSelectMenuBuilder,
-    AttachmentBuilder, REST, Routes, SlashCommandBuilder
+    ChannelSelectMenuBuilder, AttachmentBuilder, REST, Routes, SlashCommandBuilder
 } = require('discord.js');
 const fs = require('fs');
 const path = require('path');
@@ -106,6 +106,7 @@ function calculateGroupScore(group) {
 }
 
 const activeVoiceSessions = new Map(); // guildId:userId -> { groupName, joinedAt, lastTickAt }
+const pendingOldGroupDrafts = new Map(); // adminUserId -> { groupName, chatId, voiceId, lbId, step }
 
 const client = new Client({
     intents: [
@@ -292,7 +293,7 @@ function resolveChannel(guild, arg) {
     return guild.channels.cache.find(c => c.name.toLowerCase() === lowered) || null;
 }
 
-// ================= الصور واللوحات التفاعلية =================
+// ================= اللوحات (صورة وتحتها الأزرار فقط بدون إيمبد أو نصوص) =================
 function resolvePanelImage() {
     const candidates = [
         'group-panel.png',
@@ -310,24 +311,16 @@ function resolvePanelImage() {
     return null;
 }
 
-function attachPanelImageIfExists(embed) {
+function buildImageOnlyPanelMessage(components) {
     const img = resolvePanelImage();
     if (img) {
         const attachment = new AttachmentBuilder(img.fullPath, { name: img.fileName });
-        embed.setImage(`attachment://${img.fileName}`);
-        return { embed, files: [attachment] };
+        return { files: [attachment], components };
     }
-    return { embed, files: [] };
+    return { components };
 }
 
 function buildPublicGroupPanelPayload() {
-    const embed = new EmbedBuilder()
-        .setColor('#141414')
-        .setTitle('نظام القروبات')
-        .setDescription('اختر الإجراء المطلوب من الأزرار أدناه.');
-
-    const { embed: finalEmbed, files } = attachPanelImageIfExists(embed);
-
     const row = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId('btn_join_request')
@@ -342,23 +335,10 @@ function buildPublicGroupPanelPayload() {
             .setLabel('انشاء قروب')
             .setStyle(ButtonStyle.Secondary)
     );
-
-    return { embeds: [finalEmbed], files, components: [row] };
+    return buildImageOnlyPanelMessage([row]);
 }
 
 function buildAdminGroupPanelPayload() {
-    const embed = new EmbedBuilder()
-        .setColor('#141414')
-        .setTitle('لوحة تحكم الإدارة - القروبات')
-        .setDescription(
-            '1. انشاء قروب: فتح نموذج إنشاء قروب جديد مع تحديد الاسم والمدير.\n' +
-            '2. حذف قروب: اختيار قروب مسجل وحذفه مع روماته.\n' +
-            '3. تسجيل قديم: ربط قروب موجود مسبقا عبر رومات الشات والفويس والليدربورد.\n' +
-            '4. تحديث الليدربورد: تحديث فوري إضافي لرسائل الليدربورد (يحدث تلقائيا كل دقيقتين).'
-        );
-
-    const { embed: finalEmbed, files } = attachPanelImageIfExists(embed);
-
     const row = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId('admin_btn_create_group')
@@ -371,28 +351,12 @@ function buildAdminGroupPanelPayload() {
         new ButtonBuilder()
             .setCustomId('admin_btn_register_old')
             .setLabel('تسجيل قديم')
-            .setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder()
-            .setCustomId('admin_btn_sync_lb')
-            .setLabel('تحديث الليدربورد')
             .setStyle(ButtonStyle.Secondary)
     );
-
-    return { embeds: [finalEmbed], files, components: [row] };
+    return buildImageOnlyPanelMessage([row]);
 }
 
-function buildLeaderGroupPanelPayload(groupName, groupData) {
-    const embed = new EmbedBuilder()
-        .setColor('#141414')
-        .setTitle(`لوحة تحكم القروب - ${groupName}`)
-        .setDescription(
-            `المدير: <@${groupData.leaderId}>\n` +
-            `النائب: ${groupData.deputyId ? `<@${groupData.deputyId}>` : 'غير محدد'}\n` +
-            `عدد الأعضاء: ${groupData.members.length}`
-        );
-
-    const { embed: finalEmbed, files } = attachPanelImageIfExists(embed);
-
+function buildLeaderGroupPanelPayload() {
     const row1 = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId('mgr_btn_add_member')
@@ -439,7 +403,31 @@ function buildLeaderGroupPanelPayload(groupName, groupData) {
             .setStyle(ButtonStyle.Secondary)
     );
 
-    return { embeds: [finalEmbed], files, components: [row1, row2] };
+    const row3 = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId('mgr_btn_guide')
+            .setLabel('شرح الازرار')
+            .setStyle(ButtonStyle.Secondary)
+    );
+
+    return buildImageOnlyPanelMessage([row1, row2, row3]);
+}
+
+function buildLeaderButtonsGuideEmbed() {
+    return new EmbedBuilder()
+        .setColor('#141414')
+        .setTitle('شرح أزرار لوحة تحكم مدير القروب')
+        .setDescription(
+            '1. اضافة عضو: يفتح قائمة أعضاء السيرفر لإضافة العضو المختار إلى رومات القروب.\n' +
+            '2. طرد عضو: يفتح قائمة أعضاء السيرفر لطرد العضو وسحب صلاحياته وفصله من الفويس.\n' +
+            '3. تحديد نائب: يفتح قائمة أعضاء السيرفر لتعيين نائب مدير القروب ومنحه صلاحيات الشات والفويس.\n' +
+            '4. سحب النائب: يفتح قائمة أعضاء السيرفر لسحب صفة النائب وصلاحياتها من العضو.\n' +
+            '5. تغيير الاسم: يفتح نافذة لإدخال الاسم الجديد للقروب وتحديث أسماء الرومات.\n' +
+            '6. قفل الدردشة / فتح الدردشة: يقفل أو يفتح الكتابة في شات القروب عن الأعضاء.\n' +
+            '7. صلاحية لعضو: يفتح قائمة أعضاء السيرفر لمنح العضو صلاحية إرسال الملفات والروابط وإدارة الرسائل.\n' +
+            '8. سجن / تايم اوت: يفتح قائمة أعضاء السيرفر لمنع العضو من الكتابة والتحدث داخل القروب.\n' +
+            '9. استدعاء اداري: يفتح نافذة لكتابة سبب الاستدعاء وإرسال نداء للإدارة في شات القروب.'
+        );
 }
 
 // ================= تقارير الليدربورد والتحديث التلقائي كل دقيقتين =================
@@ -581,6 +569,31 @@ async function syncAllLeaderboards(guild) {
             }
         }
     }
+}
+
+async function registerOldGroupFinal(guild, db, adminId, leaderId, draft) {
+    const cleanName = draft.groupName.trim();
+    const members = draft.members && draft.members.length ? [...new Set([...draft.members, leaderId])] : [leaderId];
+
+    db.groups[cleanName] = {
+        leaderId,
+        deputyId: null,
+        members,
+        chatId: draft.chatId,
+        voiceId: draft.voiceId,
+        lbId: draft.lbId,
+        stats: {},
+        analytics: {
+            totalMessages: 0,
+            voiceJoins: 0,
+            voiceMinutes: 0,
+            activeUsers: {},
+            lbMessageId: null
+        }
+    };
+    saveDB(db);
+    pendingOldGroupDrafts.delete(`${guild.id}:${adminId}`);
+    await syncGroupLeaderboardChannel(guild, db, cleanName);
 }
 
 // ================= تنفيذ إنشاء القروب =================
@@ -757,12 +770,26 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
     }
 });
 
-// ================= استقبال أوامر الرسائل (! و +) وتتبع الرسائل =================
+// ================= استقبال أوامر الرسائل (! و +) والمنشنات وتتبع الرسائل =================
 client.on('messageCreate', async (message) => {
     if (message.author.bot || !message.guild) return;
 
     const db = loadDB();
     const guild = message.guild;
+
+    // إذا كان الأدمن في خطوة انتظار منشن مدير القروب القديم
+    const pendingKey = `${guild.id}:${message.author.id}`;
+    const pendingDraft = pendingOldGroupDrafts.get(pendingKey);
+    if (pendingDraft && pendingDraft.step === 'await_leader_mention' && isAdmin(message.member)) {
+        const mentionedUser = message.mentions.users.first() || await resolveUser(guild, message.content);
+        if (mentionedUser) {
+            await registerOldGroupFinal(guild, db, message.author.id, mentionedUser.id, pendingDraft);
+            return message.reply(
+                `تم اعتماد <@${mentionedUser.id}> مديراً لقروب **${pendingDraft.groupName}** وربط الرومات بنجاح:\n` +
+                `الشات: <#${pendingDraft.chatId}> | الفويس: <#${pendingDraft.voiceId}> | الليدربورد: <#${pendingDraft.lbId}>`
+            );
+        }
+    }
 
     const chatGroup = findGroupByChatId(db, message.channel.id);
     if (chatGroup) {
@@ -796,11 +823,7 @@ client.on('messageCreate', async (message) => {
             if (!userGroup && !isAdmin(message.member)) {
                 return message.reply('هذه اللوحة مخصصة لمدراء القروبات فقط.');
             }
-            const targetGroup = userGroup || Object.entries(db.groups).map(([name, data]) => ({ name, data }))[0];
-            if (!targetGroup) {
-                return message.reply('لا يوجد قروب مسجل حاليا لعرض لوحة التحكم الخاصة به.');
-            }
-            const payload = buildLeaderGroupPanelPayload(targetGroup.name, targetGroup.data);
+            const payload = buildLeaderGroupPanelPayload();
             return message.channel.send(payload);
         }
 
@@ -1149,11 +1172,7 @@ client.on('interactionCreate', async interaction => {
             if (!userGroup && !isAdmin(interaction.member)) {
                 return interaction.reply({ content: 'هذه اللوحة مخصصة لمدراء القروبات فقط.', ephemeral: true });
             }
-            const targetGroup = userGroup || Object.entries(db.groups).map(([name, data]) => ({ name, data }))[0];
-            if (!targetGroup) {
-                return interaction.reply({ content: 'لا يوجد قروب مسجل حاليا.', ephemeral: true });
-            }
-            const payload = buildLeaderGroupPanelPayload(targetGroup.name, targetGroup.data);
+            const payload = buildLeaderGroupPanelPayload();
             await interaction.channel.send(payload);
             return interaction.reply({ content: 'تم إرسال لوحة تحكم القروب.', ephemeral: true });
         }
@@ -1449,63 +1468,45 @@ client.on('interactionCreate', async interaction => {
             return interaction.reply({ content: 'حدد القروب المراد حذفه:', components: [row], ephemeral: true });
         }
 
+        // تسجيل قديم: يبدأ باختيار الشات والفويس والليدربورد من القوائم ثم منشن المدير
         if (customId === 'admin_btn_register_old') {
             if (!isAdmin(interaction.member)) {
                 return interaction.reply({ content: 'هذا الزر مخصص للإدارة فقط.', ephemeral: true });
             }
 
             const modal = new ModalBuilder()
-                .setCustomId('modal_admin_register_old')
+                .setCustomId('modal_old_group_name')
                 .setTitle('تسجيل قروب قديم');
 
             const nameInput = new TextInputBuilder()
-                .setCustomId('inp_old_name')
+                .setCustomId('inp_old_group_name')
                 .setLabel('اسم القروب')
                 .setStyle(TextInputStyle.Short)
                 .setRequired(true);
 
-            const leaderInput = new TextInputBuilder()
-                .setCustomId('inp_old_leader')
-                .setLabel('يوزر أو آيدي مدير القروب')
-                .setStyle(TextInputStyle.Short)
-                .setRequired(true);
-
-            const chatInput = new TextInputBuilder()
-                .setCustomId('inp_old_chat')
-                .setLabel('روم الشات (#شات أو آيدي الروم)')
-                .setStyle(TextInputStyle.Short)
-                .setRequired(true);
-
-            const voiceInput = new TextInputBuilder()
-                .setCustomId('inp_old_voice')
-                .setLabel('روم الفويس (اسم/آيدي/منشن الروم)')
-                .setStyle(TextInputStyle.Short)
-                .setRequired(true);
-
-            const lbInput = new TextInputBuilder()
-                .setCustomId('inp_old_lb')
-                .setLabel('روم الليدربورد (#روم أو آيدي الروم)')
-                .setStyle(TextInputStyle.Short)
-                .setRequired(true);
-
-            modal.addComponents(
-                new ActionRowBuilder().addComponents(nameInput),
-                new ActionRowBuilder().addComponents(leaderInput),
-                new ActionRowBuilder().addComponents(chatInput),
-                new ActionRowBuilder().addComponents(voiceInput),
-                new ActionRowBuilder().addComponents(lbInput)
-            );
-
+            modal.addComponents(new ActionRowBuilder().addComponents(nameInput));
             return interaction.showModal(modal);
         }
 
-        if (customId === 'admin_btn_sync_lb') {
+        if (customId === 'old_step_mention_leader') {
             if (!isAdmin(interaction.member)) {
-                return interaction.reply({ content: 'هذا الزر مخصص للإدارة فقط.', ephemeral: true });
+                return interaction.reply({ content: 'هذا الإجراء مخصص للإدارة فقط.', ephemeral: true });
             }
-            await interaction.deferReply({ ephemeral: true });
-            await syncAllLeaderboards(guild);
-            return interaction.editReply('تم تحديث رسائل الليدربورد فورا (ويتم تحديثها تلقائيا كل دقيقتين).');
+            const draft = pendingOldGroupDrafts.get(`${guild.id}:${interaction.user.id}`);
+            if (!draft || !draft.chatId || !draft.voiceId || !draft.lbId) {
+                return interaction.reply({ content: 'يرجى تحديد الشات والفويس والليدربورد أولاً.', ephemeral: true });
+            }
+            draft.step = 'await_leader_mention';
+            pendingOldGroupDrafts.set(`${guild.id}:${interaction.user.id}`, draft);
+
+            return interaction.reply({
+                content: `منشن الآن العضو الذي سيكون مدير القروب **${draft.groupName}** في الشات ليتم اعتماده مباشرة.`,
+                ephemeral: true
+            });
+        }
+
+        if (customId === 'mgr_btn_guide') {
+            return interaction.reply({ embeds: [buildLeaderButtonsGuideEmbed()], ephemeral: true });
         }
 
         if (customId.startsWith('mgr_btn_')) {
@@ -1759,11 +1760,76 @@ client.on('interactionCreate', async interaction => {
         }
     }
 
+    // ---------------- قوائم اختيار الرومات (ChannelSelectMenu) ----------------
+    if (interaction.isChannelSelectMenu()) {
+        const draftKey = `${guild.id}:${interaction.user.id}`;
+        const draft = pendingOldGroupDrafts.get(draftKey);
+        if (!draft) {
+            return interaction.reply({ content: 'انتهت جلسة التسجيل القديم، اضغط على تسجيل قديم مرة أخرى.', ephemeral: true });
+        }
+
+        if (interaction.customId === 'old_pick_chat') {
+            draft.chatId = interaction.values[0];
+            pendingOldGroupDrafts.set(draftKey, draft);
+            return interaction.reply({ content: `تم تحديد روم الشات: <#${draft.chatId}>`, ephemeral: true });
+        }
+
+        if (interaction.customId === 'old_pick_voice') {
+            draft.voiceId = interaction.values[0];
+            pendingOldGroupDrafts.set(draftKey, draft);
+            return interaction.reply({ content: `تم تحديد روم الفويس: <#${draft.voiceId}>`, ephemeral: true });
+        }
+
+        if (interaction.customId === 'old_pick_lb') {
+            draft.lbId = interaction.values[0];
+            draft.step = 'await_leader_mention';
+            pendingOldGroupDrafts.set(draftKey, draft);
+
+            const leaderPicker = new UserSelectMenuBuilder()
+                .setCustomId('old_pick_leader_user')
+                .setPlaceholder('اختر مدير القروب أو منشنه في الشات')
+                .setMinValues(1)
+                .setMaxValues(1);
+
+            const mentionBtn = new ButtonBuilder()
+                .setCustomId('old_step_mention_leader')
+                .setLabel('منشن مدير القروب في الشات')
+                .setStyle(ButtonStyle.Secondary);
+
+            return interaction.reply({
+                content:
+                    `تم تحديد الرومات الثلاثة لقروب **${draft.groupName}**:\n` +
+                    `الشات: <#${draft.chatId}> | الفويس: <#${draft.voiceId}> | الليدربورد: <#${draft.lbId}>\n` +
+                    `اختر مدير القروب من القائمة أو اضغط الزر لمنشنته في الشات:`,
+                components: [
+                    new ActionRowBuilder().addComponents(leaderPicker),
+                    new ActionRowBuilder().addComponents(mentionBtn)
+                ],
+                ephemeral: true
+            });
+        }
+    }
+
     // ---------------- قوائم اختيار الأعضاء (UserSelectMenu) ----------------
     if (interaction.isUserSelectMenu()) {
         const selectedUserId = interaction.values[0];
         const targetUser = await guild.members.fetch(selectedUserId).then(m => m.user).catch(() => null);
         if (!targetUser) return interaction.reply({ content: 'تعذر العثور على العضو.', ephemeral: true });
+
+        if (interaction.customId === 'old_pick_leader_user') {
+            const draftKey = `${guild.id}:${interaction.user.id}`;
+            const draft = pendingOldGroupDrafts.get(draftKey);
+            if (!draft) {
+                return interaction.reply({ content: 'انتهت جلسة التسجيل القديم.', ephemeral: true });
+            }
+            await registerOldGroupFinal(guild, db, interaction.user.id, targetUser.id, draft);
+            return interaction.reply({
+                content:
+                    `تم تسجيل القروب القديم **${draft.groupName}** وتعيين <@${targetUser.id}> مديراً له بنجاح.\n` +
+                    `الشات: <#${draft.chatId}> | الفويس: <#${draft.voiceId}> | الليدربورد: <#${draft.lbId}>`,
+                ephemeral: true
+            });
+        }
 
         if (interaction.customId.startsWith('mgr_select_add_')) {
             const groupName = interaction.customId.replace('mgr_select_add_', '');
@@ -1975,45 +2041,42 @@ client.on('interactionCreate', async interaction => {
             return interaction.editReply(res.message);
         }
 
-        if (interaction.customId === 'modal_admin_register_old') {
+        if (interaction.customId === 'modal_old_group_name') {
             if (!isAdmin(interaction.member)) return interaction.reply({ content: 'غير مصرح لك.', ephemeral: true });
-            await interaction.deferReply({ ephemeral: true });
 
-            const name = interaction.fields.getTextInputValue('inp_old_name').trim();
-            const leaderRaw = interaction.fields.getTextInputValue('inp_old_leader').trim();
-            const chatRaw = interaction.fields.getTextInputValue('inp_old_chat').trim();
-            const voiceRaw = interaction.fields.getTextInputValue('inp_old_voice').trim();
-            const lbRaw = interaction.fields.getTextInputValue('inp_old_lb').trim();
+            const groupName = interaction.fields.getTextInputValue('inp_old_group_name').trim();
+            pendingOldGroupDrafts.set(`${guild.id}:${interaction.user.id}`, {
+                groupName,
+                chatId: null,
+                voiceId: null,
+                lbId: null,
+                step: 'pick_channels'
+            });
 
-            const leader = await resolveUser(guild, leaderRaw);
-            const chat = resolveChannel(guild, chatRaw);
-            const voice = resolveChannel(guild, voiceRaw);
-            const lb = resolveChannel(guild, lbRaw);
+            const chatSelect = new ChannelSelectMenuBuilder()
+                .setCustomId('old_pick_chat')
+                .setPlaceholder('1. اختر روم الشات الخاص بالقروب')
+                .setChannelTypes([ChannelType.GuildText]);
 
-            if (!name || !leader || !chat || !voice || !lb) {
-                return interaction.editReply('تأكد من صحة اسم القروب والمدير والرومات الثلاثة (الشات، الفويس، الليدربورد).');
-            }
+            const voiceSelect = new ChannelSelectMenuBuilder()
+                .setCustomId('old_pick_voice')
+                .setPlaceholder('2. اختر الروم الصوتي الخاص بالقروب')
+                .setChannelTypes([ChannelType.GuildVoice]);
 
-            db.groups[name] = {
-                leaderId: leader.id,
-                deputyId: null,
-                members: [leader.id],
-                chatId: chat.id,
-                voiceId: voice.id,
-                lbId: lb.id,
-                stats: {},
-                analytics: {
-                    totalMessages: 0,
-                    voiceJoins: 0,
-                    voiceMinutes: 0,
-                    activeUsers: {},
-                    lbMessageId: null
-                }
-            };
-            saveDB(db);
-            await syncGroupLeaderboardChannel(guild, db, name);
+            const lbSelect = new ChannelSelectMenuBuilder()
+                .setCustomId('old_pick_lb')
+                .setPlaceholder('3. اختر روم الليدربورد الخاص بالقروب')
+                .setChannelTypes([ChannelType.GuildText]);
 
-            return interaction.editReply(`تم تسجيل القروب القديم ${name} وربط الرومات الثلاثة بنجاح.`);
+            return interaction.reply({
+                content: `حدد رومات قروب **${groupName}** من القوائم أدناه بالترتيب (الشات، الفويس، ثم الليدربورد):`,
+                components: [
+                    new ActionRowBuilder().addComponents(chatSelect),
+                    new ActionRowBuilder().addComponents(voiceSelect),
+                    new ActionRowBuilder().addComponents(lbSelect)
+                ],
+                ephemeral: true
+            });
         }
 
         if (interaction.customId === 'modal_ticket_create_group') {
