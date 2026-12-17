@@ -1,7 +1,7 @@
 const {
     Client, GatewayIntentBits, Partials, EmbedBuilder, ActionRowBuilder,
     ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle,
-    PermissionsBitField, ChannelType, StringSelectMenuBuilder,
+    PermissionsBitField, ChannelType, StringSelectMenuBuilder, UserSelectMenuBuilder,
     AttachmentBuilder, REST, Routes, SlashCommandBuilder
 } = require('discord.js');
 const fs = require('fs');
@@ -9,11 +9,11 @@ const path = require('path');
 require('dotenv').config();
 
 process.on('unhandledRejection', (err) => {
-    console.error('❌ Unhandled Rejection:', err);
+    console.error('Unhandled Rejection:', err);
 });
 
 process.on('uncaughtException', (err) => {
-    console.error('❌ Unhandled Exception:', err);
+    console.error('Unhandled Exception:', err);
 });
 
 // ================= إعدادات السيرفر =================
@@ -33,11 +33,14 @@ const CONFIG = {
 
     // آيديهات رتب الإدارة لتذاكر إنشاء القروب والاستدعاء (عدّلها لو حبيت)
     ROLE_HIGH_STAFF: 'ID_رتبة_High_Staff',
-    ROLE_MANAGEMENT: 'ID_رتبة_Management'
+    ROLE_MANAGEMENT: 'ID_رتبة_Management',
+
+    // فاصل التحديث التلقائي بالمللي ثانية (كل دقيقتين = 120000)
+    AUTO_SYNC_INTERVAL_MS: 2 * 60 * 1000
 };
 
 if (!CONFIG.TOKEN) {
-    console.error('❌ Missing DISCORD_TOKEN (or TOKEN) environment variable.');
+    console.error('Missing DISCORD_TOKEN (or TOKEN) environment variable.');
     process.exit(1);
 }
 
@@ -45,11 +48,12 @@ if (!CONFIG.TOKEN) {
 const DB_FILE = './database.json';
 function loadDB() {
     if (!fs.existsSync(DB_FILE)) {
-        fs.writeFileSync(DB_FILE, JSON.stringify({ groups: {}, jail: {} }, null, 2));
+        fs.writeFileSync(DB_FILE, JSON.stringify({ groups: {}, jail: {}, globalLb: null }, null, 2));
     }
     const data = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
     if (!data.groups) data.groups = {};
     if (!data.jail) data.jail = {};
+    if (!data.globalLb) data.globalLb = null;
     return data;
 }
 function saveDB(data) {
@@ -83,8 +87,15 @@ function getUserStat(analytics, userId) {
 
 function calculateGroupScore(group) {
     const a = ensureGroupAnalytics(group);
-    const activeCount = Object.values(a.activeUsers).filter(u => (u.messages || 0) > 0 || (u.voiceJoins || 0) > 0 || (u.voiceMinutes || 0) > 0).length;
-    const score = (a.totalMessages || 0) * 2 + (a.voiceJoins || 0) * 5 + (a.voiceMinutes || 0) * 1 + activeCount * 10;
+    const activeCount = Object.values(a.activeUsers).filter(
+        u => (u.messages || 0) > 0 || (u.voiceJoins || 0) > 0 || (u.voiceMinutes || 0) > 0
+    ).length;
+    const score =
+        (a.totalMessages || 0) * 2 +
+        (a.voiceJoins || 0) * 5 +
+        (a.voiceMinutes || 0) * 1 +
+        activeCount * 10;
+
     return {
         score,
         totalMessages: a.totalMessages || 0,
@@ -94,8 +105,7 @@ function calculateGroupScore(group) {
     };
 }
 
-// تتبع دخول الفويس لحساب المرات والدقائق
-const activeVoiceSessions = new Map(); // userId -> { groupName, joinedAt }
+const activeVoiceSessions = new Map(); // guildId:userId -> { groupName, joinedAt, lastTickAt }
 
 const client = new Client({
     intents: [
@@ -112,7 +122,7 @@ const client = new Client({
 const slashCommands = [
     new SlashCommandBuilder()
         .setName('creategroup')
-        .setDescription('إنشاء قروب جديد متكامل (شات + فويس + ليدربورد)')
+        .setDescription('انشاء قروب جديد متكامل (شات + فويس + ليدربورد)')
         .addStringOption(opt => opt.setName('name').setDescription('اسم القروب').setRequired(true))
         .addUserOption(opt => opt.setName('leader').setDescription('مدير القروب').setRequired(true))
         .addUserOption(opt => opt.setName('deputy').setDescription('نائب مدير القروب').setRequired(false)),
@@ -124,11 +134,19 @@ const slashCommands = [
 
     new SlashCommandBuilder()
         .setName('لوحة-قروب')
-        .setDescription('إرسال لوحة التحكم وطلبات الانضمام للقروبات'),
+        .setDescription('ارسال لوحة القروبات التفاعلية'),
+
+    new SlashCommandBuilder()
+        .setName('قروب')
+        .setDescription('فتح لوحة تحكم الادارة للقروبات'),
+
+    new SlashCommandBuilder()
+        .setName('تحكم-قروبات')
+        .setDescription('فتح لوحة تحكم مدير القروب'),
 
     new SlashCommandBuilder()
         .setName('تسجيل-قروب-قديم')
-        .setDescription('ربط قروب موجود مسبقاً بنظام البوت')
+        .setDescription('ربط قروب موجود مسبقا بنظام البوت')
         .addStringOption(opt => opt.setName('name').setDescription('اسم القروب').setRequired(true))
         .addUserOption(opt => opt.setName('leader').setDescription('مدير القروب').setRequired(true))
         .addChannelOption(opt => opt.setName('chat').setDescription('روم الشات الحالي').setRequired(true))
@@ -137,7 +155,7 @@ const slashCommands = [
 
     new SlashCommandBuilder()
         .setName('ليد-بورد')
-        .setDescription('عرض أكثر القروبات تفاعلاً وتجميعاً للنقاط'),
+        .setDescription('عرض ترتيب القروبات الاكثر تفاعلا وتجميعا للنقاط'),
 
     new SlashCommandBuilder()
         .setName('تغيير-اسم-القروب')
@@ -146,8 +164,8 @@ const slashCommands = [
 
     new SlashCommandBuilder()
         .setName('اضافة-عضو-للقروب')
-        .setDescription('[للمدير] إضافة عضو جديد ليتمكن من رؤية رومات القروب')
-        .addUserOption(opt => opt.setName('member').setDescription('العضو المراد إضافته').setRequired(true)),
+        .setDescription('[للمدير] اضافة عضو جديد ليتمكن من رؤية رومات القروب')
+        .addUserOption(opt => opt.setName('member').setDescription('العضو المراد اضافته').setRequired(true)),
 
     new SlashCommandBuilder()
         .setName('طرد-عضو')
@@ -162,31 +180,36 @@ const slashCommands = [
 
     new SlashCommandBuilder()
         .setName('تايم-اوت')
-        .setDescription('[للمدير] إعطاء تايم اوت للعضو داخل رومات القروب فقط')
+        .setDescription('[للمدير] اعطاء تايم اوت للعضو داخل رومات القروب فقط')
         .addUserOption(opt => opt.setName('member').setDescription('العضو').setRequired(true))
         .addIntegerOption(opt => opt.setName('minutes').setDescription('المدة بالدقائق').setRequired(true)),
 
     new SlashCommandBuilder()
         .setName('صلاحية-لعضو')
-        .setDescription('[للمدير] إعطاء صلاحية إضافية (إرسال صور/روابط) لعضو في القروب')
+        .setDescription('[للمدير] اعطاء صلاحية اضافية (ارسال صور/روابط) لعضو في القروب')
         .addUserOption(opt => opt.setName('member').setDescription('العضو').setRequired(true)),
 
     new SlashCommandBuilder()
         .setName('قفل-الدردشة')
-        .setDescription('[للمدير] قفل الكتابة في شات القروب عن الأعضاء'),
+        .setDescription('[للمدير] قفل الكتابة في شات القروب عن الاعضاء'),
 
     new SlashCommandBuilder()
         .setName('فتح-الدردشة')
-        .setDescription('[للمدير] فتح الكتابة في شات القروب للأعضاء'),
+        .setDescription('[للمدير] فتح الكتابة في شات القروب للاعضاء'),
 
     new SlashCommandBuilder()
         .setName('تحديد-نائب-قروب')
-        .setDescription('[للمدير] تعيين أو تغيير نائب مدير القروب')
+        .setDescription('[للمدير] تعيين او تغيير نائب مدير القروب')
         .addUserOption(opt => opt.setName('deputy').setDescription('النائب الجديد').setRequired(true)),
 
     new SlashCommandBuilder()
+        .setName('سحب-نائب-قروب')
+        .setDescription('[للمدير] سحب صفة النائب من عضو القروب')
+        .addUserOption(opt => opt.setName('deputy').setDescription('العضو المراد سحب النيابة منه').setRequired(false)),
+
+    new SlashCommandBuilder()
         .setName('استدعاء-اداري')
-        .setDescription('[للمدير والنائب] استدعاء الإدارة لحل مشكلة في القروب')
+        .setDescription('[للمدير والنائب] استدعاء الادارة لحل مشكلة في القروب')
         .addStringOption(opt => opt.setName('reason').setDescription('سبب الاستدعاء').setRequired(true))
 ].map(cmd => cmd.toJSON());
 
@@ -230,22 +253,46 @@ function findGroupByVoiceId(db, channelId) {
 
 async function resolveUser(guild, arg) {
     if (!arg) return null;
-    const mentionMatch = arg.match(/^<@!?(\d+)>$/);
-    const userId = mentionMatch ? mentionMatch[1] : arg.replace(/\D/g, '');
-    if (!userId) return null;
-    const cached = guild.members.cache.get(userId);
-    if (cached) return cached.user;
-    const fetched = await guild.members.fetch(userId).catch(() => null);
-    return fetched ? fetched.user : null;
+    const clean = arg.trim();
+    const mentionMatch = clean.match(/^<@!?(\d+)>$/);
+    let userId = mentionMatch ? mentionMatch[1] : clean.replace(/\D/g, '');
+
+    if (userId) {
+        const cached = guild.members.cache.get(userId);
+        if (cached) return cached.user;
+        const fetched = await guild.members.fetch(userId).catch(() => null);
+        if (fetched) return fetched.user;
+    }
+
+    const lowered = clean.replace(/^@/, '').toLowerCase();
+    if (!lowered) return null;
+
+    if (guild.members.cache.size < guild.memberCount) {
+        await guild.members.fetch().catch(() => {});
+    }
+
+    const matchedMember = guild.members.cache.find(m =>
+        m.user.username.toLowerCase() === lowered ||
+        (m.user.globalName && m.user.globalName.toLowerCase() === lowered) ||
+        (m.displayName && m.displayName.toLowerCase() === lowered)
+    );
+    return matchedMember ? matchedMember.user : null;
 }
 
 function resolveChannel(guild, arg) {
     if (!arg) return null;
-    const mentionMatch = arg.match(/^<#(\d+)>$/);
-    const chId = mentionMatch ? mentionMatch[1] : arg.replace(/\D/g, '');
-    return guild.channels.cache.get(chId) || null;
+    const clean = arg.trim();
+    const mentionMatch = clean.match(/^<#(\d+)>$/);
+    const chId = mentionMatch ? mentionMatch[1] : clean.replace(/\D/g, '');
+    if (chId) {
+        const byId = guild.channels.cache.get(chId);
+        if (byId) return byId;
+    }
+    const lowered = clean.replace(/^#/, '').toLowerCase();
+    return guild.channels.cache.find(c => c.name.toLowerCase() === lowered) || null;
 }
 
+// ================= الصور واللوحات التفاعلية =================
 function resolvePanelImage() {
     const candidates = [
         'group-panel.png',
@@ -263,7 +310,24 @@ function resolvePanelImage() {
     return null;
 }
 
-function buildGroupPanelPayload() {
+function attachPanelImageIfExists(embed) {
+    const img = resolvePanelImage();
+    if (img) {
+        const attachment = new AttachmentBuilder(img.fullPath, { name: img.fileName });
+        embed.setImage(`attachment://${img.fileName}`);
+        return { embed, files: [attachment] };
+    }
+    return { embed, files: [] };
+}
+
+function buildPublicGroupPanelPayload() {
+    const embed = new EmbedBuilder()
+        .setColor('#141414')
+        .setTitle('نظام القروبات')
+        .setDescription('اختر الإجراء المطلوب من الأزرار أدناه.');
+
+    const { embed: finalEmbed, files } = attachPanelImageIfExists(embed);
+
     const row = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId('btn_join_request')
@@ -279,20 +343,132 @@ function buildGroupPanelPayload() {
             .setStyle(ButtonStyle.Secondary)
     );
 
-    const img = resolvePanelImage();
-    if (img) {
-        const attachment = new AttachmentBuilder(img.fullPath, { name: img.fileName });
-        const embed = new EmbedBuilder()
-            .setColor('#1a1a1a')
-            .setImage(`attachment://${img.fileName}`);
-        return { embeds: [embed], files: [attachment], components: [row] };
+    return { embeds: [finalEmbed], files, components: [row] };
+}
+
+function buildAdminGroupPanelPayload() {
+    const embed = new EmbedBuilder()
+        .setColor('#141414')
+        .setTitle('لوحة تحكم الإدارة - القروبات')
+        .setDescription(
+            '1. انشاء قروب: فتح نموذج إنشاء قروب جديد مع تحديد الاسم والمدير.\n' +
+            '2. حذف قروب: اختيار قروب مسجل وحذفه مع روماته.\n' +
+            '3. تسجيل قديم: ربط قروب موجود مسبقا عبر رومات الشات والفويس والليدربورد.\n' +
+            '4. تحديث الليدربورد: تحديث فوري إضافي لرسائل الليدربورد (يحدث تلقائيا كل دقيقتين).'
+        );
+
+    const { embed: finalEmbed, files } = attachPanelImageIfExists(embed);
+
+    const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId('admin_btn_create_group')
+            .setLabel('انشاء قروب')
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId('admin_btn_delete_group')
+            .setLabel('حذف قروب')
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId('admin_btn_register_old')
+            .setLabel('تسجيل قديم')
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId('admin_btn_sync_lb')
+            .setLabel('تحديث الليدربورد')
+            .setStyle(ButtonStyle.Secondary)
+    );
+
+    return { embeds: [finalEmbed], files, components: [row] };
+}
+
+function buildLeaderGroupPanelPayload(groupName, groupData) {
+    const embed = new EmbedBuilder()
+        .setColor('#141414')
+        .setTitle(`لوحة تحكم القروب - ${groupName}`)
+        .setDescription(
+            `المدير: <@${groupData.leaderId}>\n` +
+            `النائب: ${groupData.deputyId ? `<@${groupData.deputyId}>` : 'غير محدد'}\n` +
+            `عدد الأعضاء: ${groupData.members.length}`
+        );
+
+    const { embed: finalEmbed, files } = attachPanelImageIfExists(embed);
+
+    const row1 = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId('mgr_btn_add_member')
+            .setLabel('اضافة عضو')
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId('mgr_btn_kick_member')
+            .setLabel('طرد عضو')
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId('mgr_btn_set_deputy')
+            .setLabel('تحديد نائب')
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId('mgr_btn_remove_deputy')
+            .setLabel('سحب النائب')
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId('mgr_btn_rename')
+            .setLabel('تغيير الاسم')
+            .setStyle(ButtonStyle.Secondary)
+    );
+
+    const row2 = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId('mgr_btn_lock_chat')
+            .setLabel('قفل الدردشة')
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId('mgr_btn_unlock_chat')
+            .setLabel('فتح الدردشة')
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId('mgr_btn_perm_member')
+            .setLabel('صلاحية لعضو')
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId('mgr_btn_jail_member')
+            .setLabel('سجن / تايم اوت')
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId('mgr_btn_call_staff')
+            .setLabel('استدعاء اداري')
+            .setStyle(ButtonStyle.Secondary)
+    );
+
+    return { embeds: [finalEmbed], files, components: [row1, row2] };
+}
+
+// ================= تقارير الليدربورد والتحديث التلقائي كل دقيقتين =================
+function flushActiveVoiceSessionsForGuild(guild, db) {
+    const now = Date.now();
+    let changed = false;
+
+    for (const [key, session] of activeVoiceSessions.entries()) {
+        if (!key.startsWith(`${guild.id}:`)) continue;
+        const userId = key.split(':')[1];
+        const group = db.groups[session.groupName];
+        if (!group) {
+            activeVoiceSessions.delete(key);
+            continue;
+        }
+        const elapsedMinutes = Math.floor((now - session.lastTickAt) / 60000);
+        if (elapsedMinutes > 0) {
+            const analytics = ensureGroupAnalytics(group);
+            analytics.voiceMinutes = (analytics.voiceMinutes || 0) + elapsedMinutes;
+            const uStat = getUserStat(analytics, userId);
+            uStat.voiceMinutes = (uStat.voiceMinutes || 0) + elapsedMinutes;
+            session.lastTickAt = session.lastTickAt + elapsedMinutes * 60000;
+            changed = true;
+        }
     }
 
-    const fallbackEmbed = new EmbedBuilder()
-        .setColor('#1a1a1a')
-        .setTitle('نظام القروبات')
-        .setDescription('اختر الإجراء المطلوب من الأزرار بالأسفل.');
-    return { embeds: [fallbackEmbed], components: [row] };
+    if (changed) {
+        saveDB(db);
+    }
 }
 
 function buildGroupLeaderboardEmbed(groupName, groupData) {
@@ -312,23 +488,24 @@ function buildGroupLeaderboardEmbed(groupName, groupData) {
 
     const topText = topMembers.length
         ? topMembers.map((m, idx) =>
-            `**${idx + 1}.** <@${m.userId}> — **${m.points}** نقطة *(💬 ${m.messages} | 🎙️ ${m.voiceJoins} دخول / ${m.voiceMinutes}د)*`
+            `${idx + 1}. <@${m.userId}> - ${m.points} نقطة (الرسائل: ${m.messages} | الفويس: ${m.voiceJoins} دخول / ${m.voiceMinutes}د)`
         ).join('\n')
         : 'لا يوجد تفاعل مسجل بعد في هذا القروب.';
 
     return new EmbedBuilder()
-        .setColor('#1a1a1a')
-        .setTitle(`📊 تقرير ليدربورد قروب: ${groupName}`)
+        .setColor('#141414')
+        .setTitle(`تقرير ليدربورد قروب: ${groupName}`)
         .setDescription(
             `المدير: <@${groupData.leaderId}>${groupData.deputyId ? ` | النائب: <@${groupData.deputyId}>` : ''}\n` +
-            `إجمالي نقاط القروب: **${stats.score}** نقطة`
+            `إجمالي نقاط القروب: ${stats.score} نقطة`
         )
         .addFields(
-            { name: '💬 عدد الرسائل', value: `**${stats.totalMessages}**`, inline: true },
-            { name: '🎙️ دخول الفويسات', value: `**${stats.voiceJoins}** مرة *(⏱️ ${stats.voiceMinutes} د)*`, inline: true },
-            { name: '👥 الأعضاء المتفاعلين', value: `**${stats.activeCount}** عضو`, inline: true },
-            { name: '🏆 أبرز المتفاعلين في القروب', value: topText, inline: false }
+            { name: 'عدد الرسائل', value: `${stats.totalMessages}`, inline: true },
+            { name: 'دخول الفويسات', value: `${stats.voiceJoins} مرة (${stats.voiceMinutes} دقيقة)`, inline: true },
+            { name: 'الأعضاء المتفاعلين', value: `${stats.activeCount} عضو`, inline: true },
+            { name: 'أبرز المتفاعلين في القروب', value: topText, inline: false }
         )
+        .setFooter({ text: 'يتم التحديث تلقائيا كل دقيقتين' })
         .setTimestamp();
 }
 
@@ -354,7 +531,7 @@ async function syncGroupLeaderboardChannel(guild, db, groupName) {
         analytics.lbMessageId = sentMsg.id;
         saveDB(db);
     } catch (err) {
-        console.error('❌ Failed syncing group leaderboard channel:', err);
+        console.error('Failed syncing group leaderboard channel:', err);
     }
 }
 
@@ -367,102 +544,50 @@ function buildTopGroupsLeaderboardEmbed(guild, db) {
 
     if (entries.length === 0) {
         return new EmbedBuilder()
-            .setColor('#1a1a1a')
-            .setTitle('🏆 ليدربورد القروبات')
-            .setDescription('لا توجد قروبات مسجلة حالياً.');
+            .setColor('#141414')
+            .setTitle('ليدربورد القروبات')
+            .setDescription('لا توجد قروبات مسجلة حاليا.');
     }
 
     entries.sort((a, b) => b.stats.score - a.stats.score);
-    const medals = ['🥇', '🥈', '🥉'];
 
-    const lines = entries.slice(0, 10).map((item, index) => {
-        const badge = medals[index] || `**${index + 1}.**`;
-        return (
-            `${badge} **${item.name}** — **${item.stats.score}** نقطة *(المدير: <@${item.data.leaderId}>)*\n` +
-            `└ 💬 رسائل: **${item.stats.totalMessages}** | 🎙️ فويس: **${item.stats.voiceJoins}** (${item.stats.voiceMinutes}د) | 👥 متفاعلون: **${item.stats.activeCount}**`
-        );
-    });
+    const lines = entries.slice(0, 10).map((item, index) => (
+        `${index + 1}. ${item.name} - ${item.stats.score} نقطة (المدير: <@${item.data.leaderId}>)\n` +
+        `الرسائل: ${item.stats.totalMessages} | دخول الفويس: ${item.stats.voiceJoins} (${item.stats.voiceMinutes}د) | المتفاعلون: ${item.stats.activeCount}`
+    ));
 
     return new EmbedBuilder()
-        .setColor('#1a1a1a')
-        .setTitle(`🏆 ترتيب القروبات الأكثر تفاعلاً — ${guild.name}`)
+        .setColor('#141414')
+        .setTitle(`ترتيب القروبات الأكثر تفاعلا - ${guild.name}`)
         .setDescription(lines.join('\n\n'))
-        .setFooter({ text: 'يتم احتساب النقاط من الرسائل ودخول الفويس وعدد الأعضاء المتفاعلين' })
+        .setFooter({ text: 'يتم التحديث تلقائيا كل دقيقتين' })
         .setTimestamp();
 }
 
-// ================= تسجيل أوامر السلاش وتشغيل البوت =================
-client.once('clientReady', async () => {
-    console.log(`✅ Logged in as ${client.user.tag}`);
-    const rest = new REST({ version: '10' }).setToken(CONFIG.TOKEN);
-    try {
-        const guild = client.guilds.cache.first();
-        if (guild) {
-            await rest.put(
-                Routes.applicationGuildCommands(client.user.id, guild.id),
-                { body: slashCommands }
-            );
-            console.log(`✅ Slash commands registered instantly for: ${guild.name}`);
-        } else {
-            await rest.put(
-                Routes.applicationCommands(client.user.id),
-                { body: slashCommands }
-            );
-            console.log('✅ Slash commands registered globally.');
-        }
-    } catch (error) {
-        console.error('❌ Error registering slash commands:', error);
-    }
-});
-
-// ================= تتبع الفويس لليدربورد =================
-client.on('voiceStateUpdate', async (oldState, newState) => {
-    const guild = newState.guild || oldState.guild;
-    if (!guild) return;
-
-    const member = newState.member || oldState.member;
-    if (!member || member.user.bot) return;
-
+async function syncAllLeaderboards(guild) {
     const db = loadDB();
-    const oldGroup = oldState.channelId ? findGroupByVoiceId(db, oldState.channelId) : null;
-    const newGroup = newState.channelId ? findGroupByVoiceId(db, newState.channelId) : null;
+    flushActiveVoiceSessionsForGuild(guild, db);
 
-    // خروج من فويس قروب أو انتقال منه
-    if (oldGroup && oldState.channelId !== newState.channelId) {
-        const sessionKey = `${guild.id}:${member.id}`;
-        const session = activeVoiceSessions.get(sessionKey);
-        if (session && session.groupName === oldGroup.name) {
-            const elapsedMinutes = Math.max(1, Math.round((Date.now() - session.joinedAt) / 60000));
-            const analytics = ensureGroupAnalytics(oldGroup.data);
-            analytics.voiceMinutes = (analytics.voiceMinutes || 0) + elapsedMinutes;
-            const uStat = getUserStat(analytics, member.id);
-            uStat.voiceMinutes = (uStat.voiceMinutes || 0) + elapsedMinutes;
-            activeVoiceSessions.delete(sessionKey);
-            saveDB(db);
-            await syncGroupLeaderboardChannel(guild, db, oldGroup.name);
+    for (const groupName of Object.keys(db.groups)) {
+        await syncGroupLeaderboardChannel(guild, db, groupName);
+    }
+
+    if (db.globalLb && db.globalLb.channelId && db.globalLb.messageId) {
+        const ch = guild.channels.cache.get(db.globalLb.channelId);
+        if (ch && ch.type === ChannelType.GuildText) {
+            const msg = await ch.messages.fetch(db.globalLb.messageId).catch(() => null);
+            if (msg) {
+                await msg.edit({ embeds: [buildTopGroupsLeaderboardEmbed(guild, db)] }).catch(() => {});
+            }
         }
     }
+}
 
-    // دخول إلى فويس قروب
-    if (newGroup && oldState.channelId !== newState.channelId) {
-        const analytics = ensureGroupAnalytics(newGroup.data);
-        analytics.voiceJoins = (analytics.voiceJoins || 0) + 1;
-        const uStat = getUserStat(analytics, member.id);
-        uStat.voiceJoins = (uStat.voiceJoins || 0) + 1;
-
-        activeVoiceSessions.set(`${guild.id}:${member.id}`, {
-            groupName: newGroup.name,
-            joinedAt: Date.now()
-        });
-
-        saveDB(db);
-        await syncGroupLeaderboardChannel(guild, db, newGroup.name);
-    }
-});
-
-// ================= دوال تنفيذ الأوامر المشتركة بين السلاش والرسائل =================
+// ================= تنفيذ إنشاء القروب =================
 async function handleCreateGroup(guild, db, groupName, leader, deputy) {
-    if (db.groups[groupName]) {
+    const cleanName = groupName.trim();
+    if (!cleanName) return { ok: false, message: 'يرجى إدخال اسم صحيح للقروب.' };
+    if (db.groups[cleanName]) {
         return { ok: false, message: 'يوجد قروب بهذا الاسم بالفعل.' };
     }
 
@@ -491,7 +616,7 @@ async function handleCreateGroup(guild, db, groupName, leader, deputy) {
         }
     ];
 
-    if (deputy) {
+    if (deputy && deputy.id !== leader.id) {
         baseOverwrites.push({
             id: deputy.id,
             allow: [
@@ -507,21 +632,21 @@ async function handleCreateGroup(guild, db, groupName, leader, deputy) {
     }
 
     const chatChannel = await guild.channels.create({
-        name: `${groupName}・chat`,
+        name: `${cleanName}・chat`,
         type: ChannelType.GuildText,
         parent: catChat ? catChat.id : null,
         permissionOverwrites: baseOverwrites
     });
 
     const voiceChannel = await guild.channels.create({
-        name: groupName,
+        name: cleanName,
         type: ChannelType.GuildVoice,
         parent: catVoice ? catVoice.id : null,
         permissionOverwrites: baseOverwrites
     });
 
     const lbChannel = await guild.channels.create({
-        name: `leaderboard-group-${groupName}`,
+        name: `leaderboard-group-${cleanName}`,
         type: ChannelType.GuildText,
         parent: catLb ? catLb.id : null,
         permissionOverwrites: [
@@ -530,10 +655,13 @@ async function handleCreateGroup(guild, db, groupName, leader, deputy) {
         ]
     });
 
-    db.groups[groupName] = {
+    const membersList = [leader.id];
+    if (deputy && deputy.id !== leader.id) membersList.push(deputy.id);
+
+    db.groups[cleanName] = {
         leaderId: leader.id,
-        deputyId: deputy ? deputy.id : null,
-        members: [leader.id, ...(deputy ? [deputy.id] : [])],
+        deputyId: deputy && deputy.id !== leader.id ? deputy.id : null,
+        members: membersList,
         chatId: chatChannel.id,
         voiceId: voiceChannel.id,
         lbId: lbChannel.id,
@@ -547,10 +675,87 @@ async function handleCreateGroup(guild, db, groupName, leader, deputy) {
         }
     };
     saveDB(db);
-    await syncGroupLeaderboardChannel(guild, db, groupName);
+    await syncGroupLeaderboardChannel(guild, db, cleanName);
 
-    return { ok: true, message: `تم إنشاء قروب **${groupName}** بنجاح وتعيين <@${leader.id}> مديراً له.` };
+    return { ok: true, message: `تم إنشاء قروب ${cleanName} بنجاح وتعيين <@${leader.id}> مديراً له.` };
 }
+
+// ================= تسجيل أوامر السلاش وتشغيل المؤقت التلقائي كل دقيقتين =================
+client.once('clientReady', async () => {
+    console.log(`Logged in as ${client.user.tag}`);
+    const rest = new REST({ version: '10' }).setToken(CONFIG.TOKEN);
+    try {
+        const guild = client.guilds.cache.first();
+        if (guild) {
+            await rest.put(
+                Routes.applicationGuildCommands(client.user.id, guild.id),
+                { body: slashCommands }
+            );
+            console.log(`Slash commands registered instantly for: ${guild.name}`);
+        } else {
+            await rest.put(
+                Routes.applicationCommands(client.user.id),
+                { body: slashCommands }
+            );
+            console.log('Slash commands registered globally.');
+        }
+    } catch (error) {
+        console.error('Error registering slash commands:', error);
+    }
+
+    for (const [, guild] of client.guilds.cache) {
+        await syncAllLeaderboards(guild).catch(() => {});
+    }
+
+    setInterval(async () => {
+        for (const [, guild] of client.guilds.cache) {
+            await syncAllLeaderboards(guild).catch(() => {});
+        }
+    }, CONFIG.AUTO_SYNC_INTERVAL_MS);
+});
+
+// ================= تتبع الفويس لليدربورد =================
+client.on('voiceStateUpdate', async (oldState, newState) => {
+    const guild = newState.guild || oldState.guild;
+    if (!guild) return;
+
+    const member = newState.member || oldState.member;
+    if (!member || member.user.bot) return;
+
+    const db = loadDB();
+    const oldGroup = oldState.channelId ? findGroupByVoiceId(db, oldState.channelId) : null;
+    const newGroup = newState.channelId ? findGroupByVoiceId(db, newState.channelId) : null;
+
+    if (oldGroup && oldState.channelId !== newState.channelId) {
+        const sessionKey = `${guild.id}:${member.id}`;
+        const session = activeVoiceSessions.get(sessionKey);
+        if (session && session.groupName === oldGroup.name) {
+            const elapsedMinutes = Math.max(1, Math.round((Date.now() - session.lastTickAt) / 60000));
+            const analytics = ensureGroupAnalytics(oldGroup.data);
+            analytics.voiceMinutes = (analytics.voiceMinutes || 0) + elapsedMinutes;
+            const uStat = getUserStat(analytics, member.id);
+            uStat.voiceMinutes = (uStat.voiceMinutes || 0) + elapsedMinutes;
+            activeVoiceSessions.delete(sessionKey);
+            saveDB(db);
+        }
+    }
+
+    if (newGroup && oldState.channelId !== newState.channelId) {
+        const analytics = ensureGroupAnalytics(newGroup.data);
+        analytics.voiceJoins = (analytics.voiceJoins || 0) + 1;
+        const uStat = getUserStat(analytics, member.id);
+        uStat.voiceJoins = (uStat.voiceJoins || 0) + 1;
+
+        const now = Date.now();
+        activeVoiceSessions.set(`${guild.id}:${member.id}`, {
+            groupName: newGroup.name,
+            joinedAt: now,
+            lastTickAt: now
+        });
+
+        saveDB(db);
+    }
+});
 
 // ================= استقبال أوامر الرسائل (! و +) وتتبع الرسائل =================
 client.on('messageCreate', async (message) => {
@@ -559,7 +764,6 @@ client.on('messageCreate', async (message) => {
     const db = loadDB();
     const guild = message.guild;
 
-    // تتبع رسائل شات القروب تلقائياً لليدربورد
     const chatGroup = findGroupByChatId(db, message.channel.id);
     if (chatGroup) {
         const analytics = ensureGroupAnalytics(chatGroup.data);
@@ -567,12 +771,10 @@ client.on('messageCreate', async (message) => {
         const uStat = getUserStat(analytics, message.author.id);
         uStat.messages = (uStat.messages || 0) + 1;
         saveDB(db);
-        if (analytics.totalMessages % 3 === 0 || !analytics.lbMessageId) {
-            await syncGroupLeaderboardChannel(guild, db, chatGroup.name);
-        }
     }
 
     const content = message.content.trim();
+    const lowerContent = content.toLowerCase();
 
     // ---------------- 1. أوامر الأدمنستريتر بالبادئة (!) ----------------
     if (content.startsWith(CONFIG.ADMIN_PREFIX)) {
@@ -581,8 +783,33 @@ client.on('messageCreate', async (message) => {
         const cmd = (cmdRaw || '').toLowerCase();
 
         if (cmd === 'ليد-بورد' || cmd === 'ليد_بورد' || cmd === 'ليدبورد') {
+            flushActiveVoiceSessionsForGuild(guild, db);
             const embed = buildTopGroupsLeaderboardEmbed(guild, db);
-            return message.reply({ embeds: [embed] });
+            const sent = await message.reply({ embeds: [embed] });
+            db.globalLb = { channelId: sent.channel.id, messageId: sent.id };
+            saveDB(db);
+            return;
+        }
+
+        if (lowerContent === '!تحكم قروبات' || lowerContent === '!تحكم-قروبات' || lowerContent === '!تحكم_قروبات') {
+            const userGroup = getUserGroup(db, message.author.id, 'leader');
+            if (!userGroup && !isAdmin(message.member)) {
+                return message.reply('هذه اللوحة مخصصة لمدراء القروبات فقط.');
+            }
+            const targetGroup = userGroup || Object.entries(db.groups).map(([name, data]) => ({ name, data }))[0];
+            if (!targetGroup) {
+                return message.reply('لا يوجد قروب مسجل حاليا لعرض لوحة التحكم الخاصة به.');
+            }
+            const payload = buildLeaderGroupPanelPayload(targetGroup.name, targetGroup.data);
+            return message.channel.send(payload);
+        }
+
+        if (cmd === 'قروب') {
+            if (!isAdmin(message.member)) {
+                return message.reply('هذا الأمر مخصص لرتبة dev و right hand والأدمنستريتر فقط.');
+            }
+            const payload = buildAdminGroupPanelPayload();
+            return message.channel.send(payload);
         }
 
         const adminCommands = [
@@ -603,7 +830,7 @@ client.on('messageCreate', async (message) => {
             const deputy = args[2] ? await resolveUser(guild, args[2]) : null;
 
             if (!groupName || !leader) {
-                return message.reply('الاستخدام الصحيح: `!creategroup اسم_القروب @المدير [@النائب]`');
+                return message.reply('الاستخدام الصحيح: !creategroup اسم_القروب @المدير [@النائب]');
             }
 
             const res = await handleCreateGroup(guild, db, groupName, leader, deputy);
@@ -612,7 +839,7 @@ client.on('messageCreate', async (message) => {
 
         if (cmd === 'حذف-قروب' || cmd === 'حذف_قروب') {
             const name = args.join(' ').trim();
-            if (!name) return message.reply('الاستخدام الصحيح: `!حذف-قروب اسم_القروب`');
+            if (!name) return message.reply('الاستخدام الصحيح: !حذف-قروب اسم_القروب');
 
             const group = db.groups[name];
             if (!group) return message.reply('لم يتم العثور على قروب بهذا الاسم.');
@@ -624,7 +851,7 @@ client.on('messageCreate', async (message) => {
             delete db.groups[name];
             saveDB(db);
 
-            return message.reply(`تم حذف قروب **${name}** وروماته بالكامل.`);
+            return message.reply(`تم حذف قروب ${name} وروماته بالكامل.`);
         }
 
         if (cmd === 'تسجيل-قروب-قديم' || cmd === 'تسجيل_قروب_قديم') {
@@ -635,7 +862,7 @@ client.on('messageCreate', async (message) => {
             const lb = resolveChannel(guild, args[4]);
 
             if (!name || !leader || !chat || !voice || !lb) {
-                return message.reply('الاستخدام الصحيح: `!تسجيل-قروب-قديم الاسم @المدير #الشات #الفويس #الليدربورد`');
+                return message.reply('الاستخدام الصحيح: !تسجيل-قروب-قديم الاسم @المدير #الشات #الفويس #الليدربورد');
             }
 
             db.groups[name] = {
@@ -657,13 +884,12 @@ client.on('messageCreate', async (message) => {
             saveDB(db);
             await syncGroupLeaderboardChannel(guild, db, name);
 
-            return message.reply(`تم ربط القروب القديم **${name}** بنظام البوت بنجاح.`);
+            return message.reply(`تم ربط القروب القديم ${name} بنظام البوت بنجاح.`);
         }
 
         if (cmd === 'لوحة-قروب' || cmd === 'لوحة_قروب') {
-            const payload = buildGroupPanelPayload();
-            await message.channel.send(payload);
-            return;
+            const payload = buildPublicGroupPanelPayload();
+            return message.channel.send(payload);
         }
     }
 
@@ -678,12 +904,12 @@ client.on('messageCreate', async (message) => {
             if (!userGroup) return message.reply('هذا الأمر متاح لمدير القروب أو النائب فقط.');
 
             const reason = args.join(' ').trim();
-            if (!reason) return message.reply('الاستخدام الصحيح: `+استدعاء-اداري السبب`');
+            if (!reason) return message.reply('الاستخدام الصحيح: +استدعاء-اداري السبب');
 
             const chatCh = guild.channels.cache.get(userGroup.data.chatId);
             if (chatCh) {
                 await chatCh.send({
-                    content: `<@&${CONFIG.ROLE_HIGH_STAFF}> <@&${CONFIG.ROLE_MANAGEMENT}>\nتم استدعاء الإدارة بواسطة <@${message.author.id}> في قروب **${userGroup.name}**.\n**السبب:** ${reason}`
+                    content: `<@&${CONFIG.ROLE_HIGH_STAFF}> <@&${CONFIG.ROLE_MANAGEMENT}>\nتم استدعاء الإدارة بواسطة <@${message.author.id}> في قروب ${userGroup.name}.\nالسبب: ${reason}`
                 });
             }
             return message.reply('تم إرسال نداء للإدارة بنجاح.');
@@ -698,7 +924,8 @@ client.on('messageCreate', async (message) => {
             'صلاحية-لعضو', 'صلاحية_لعضو',
             'قفل-الدردشة', 'قفل_الدردشة',
             'فتح-الدردشة', 'فتح_الدردشة',
-            'تحديد-نائب-قروب', 'تحديد_نائب_قروب'
+            'تحديد-نائب-قروب', 'تحديد_نائب_قروب',
+            'سحب-نائب-قروب', 'سحب_نائب_قروب'
         ];
         if (!leaderCommands.includes(cmd)) return;
 
@@ -711,7 +938,7 @@ client.on('messageCreate', async (message) => {
 
         if (cmd === 'تغيير-اسم-القروب' || cmd === 'تغيير_اسم_القروب') {
             const newName = args.join(' ').trim();
-            if (!newName) return message.reply('الاستخدام الصحيح: `+تغيير-اسم-القروب الاسم_الجديد`');
+            if (!newName) return message.reply('الاستخدام الصحيح: +تغيير-اسم-القروب الاسم_الجديد');
 
             const chatCh = guild.channels.cache.get(data.chatId);
             const voiceCh = guild.channels.cache.get(data.voiceId);
@@ -726,12 +953,12 @@ client.on('messageCreate', async (message) => {
             saveDB(db);
             await syncGroupLeaderboardChannel(guild, db, newName);
 
-            return message.reply(`تم تغيير اسم القروب من **${oldName}** إلى **${newName}**.`);
+            return message.reply(`تم تغيير اسم القروب من ${oldName} إلى ${newName}.`);
         }
 
         if (cmd === 'اضافة-عضو-للقروب' || cmd === 'اضافة_عضو_للقروب') {
             const target = await resolveUser(guild, args[0]);
-            if (!target) return message.reply('الاستخدام الصحيح: `+اضافة-عضو-للقروب @العضو`');
+            if (!target) return message.reply('الاستخدام الصحيح: +اضافة-عضو-للقروب @العضو');
 
             if (!data.members.includes(target.id)) {
                 data.members.push(target.id);
@@ -749,12 +976,12 @@ client.on('messageCreate', async (message) => {
                     });
                 }
             }
-            return message.reply(`تمت إضافة <@${target.id}> إلى قروب **${oldName}** بنجاح.`);
+            return message.reply(`تمت إضافة <@${target.id}> إلى قروب ${oldName} بنجاح.`);
         }
 
         if (cmd === 'طرد-عضو' || cmd === 'طرد_عضو') {
             const target = await resolveUser(guild, args[0]);
-            if (!target) return message.reply('الاستخدام الصحيح: `+طرد-عضو @العضو`');
+            if (!target) return message.reply('الاستخدام الصحيح: +طرد-عضو @العضو');
             if (target.id === data.leaderId) return message.reply('لا يمكنك طرد نفسك.');
 
             data.members = data.members.filter(id => id !== target.id);
@@ -771,12 +998,12 @@ client.on('messageCreate', async (message) => {
                 await memberObj.voice.disconnect().catch(() => {});
             }
 
-            return message.reply(`تم طرد <@${target.id}> من قروب **${oldName}** وإخفاء الرومات عنه.`);
+            return message.reply(`تم طرد <@${target.id}> من قروب ${oldName} وإخفاء الرومات عنه.`);
         }
 
         if (cmd === 'سجن') {
             const target = await resolveUser(guild, args[0]);
-            if (!target) return message.reply('الاستخدام الصحيح: `+سجن @العضو [السبب]`');
+            if (!target) return message.reply('الاستخدام الصحيح: +سجن @العضو [السبب]');
 
             const reason = args.slice(1).join(' ').trim();
             const chatCh = guild.channels.cache.get(data.chatId);
@@ -785,14 +1012,14 @@ client.on('messageCreate', async (message) => {
             if (chatCh) await chatCh.permissionOverwrites.edit(target.id, { SendMessages: false });
             if (voiceCh) await voiceCh.permissionOverwrites.edit(target.id, { Speak: false });
 
-            return message.reply(`تم سجن <@${target.id}> داخل القروب (منع الكتابة والتحدث)${reason ? ` — السبب: ${reason}` : ''}.`);
+            return message.reply(`تم سجن <@${target.id}> داخل القروب${reason ? ` - السبب: ${reason}` : ''}.`);
         }
 
         if (cmd === 'تايم-اوت' || cmd === 'تايم_اوت') {
             const target = await resolveUser(guild, args[0]);
             const minutes = parseInt(args[1], 10);
             if (!target || !minutes || minutes <= 0) {
-                return message.reply('الاستخدام الصحيح: `+تايم-اوت @العضو المدة_بالدقائق`');
+                return message.reply('الاستخدام الصحيح: +تايم-اوت @العضو المدة_بالدقائق');
             }
 
             const chatCh = guild.channels.cache.get(data.chatId);
@@ -806,12 +1033,12 @@ client.on('messageCreate', async (message) => {
                 if (voiceCh) await voiceCh.permissionOverwrites.edit(target.id, { Connect: true, Speak: true }).catch(() => {});
             }, minutes * 60 * 1000);
 
-            return message.reply(`تم إعطاء <@${target.id}> تايم اوت داخل القروب لمدة **${minutes}** دقيقة.`);
+            return message.reply(`تم إعطاء <@${target.id}> تايم اوت داخل القروب لمدة ${minutes} دقيقة.`);
         }
 
         if (cmd === 'صلاحية-لعضو' || cmd === 'صلاحية_لعضو') {
             const target = await resolveUser(guild, args[0]);
-            if (!target) return message.reply('الاستخدام الصحيح: `+صلاحية-لعضو @العضو`');
+            if (!target) return message.reply('الاستخدام الصحيح: +صلاحية-لعضو @العضو');
 
             const chatCh = guild.channels.cache.get(data.chatId);
             if (chatCh) {
@@ -840,7 +1067,7 @@ client.on('messageCreate', async (message) => {
 
         if (cmd === 'تحديد-نائب-قروب' || cmd === 'تحديد_نائب_قروب') {
             const deputy = await resolveUser(guild, args[0]);
-            if (!deputy) return message.reply('الاستخدام الصحيح: `+تحديد-نائب-قروب @النائب`');
+            if (!deputy) return message.reply('الاستخدام الصحيح: +تحديد-نائب-قروب @النائب');
 
             data.deputyId = deputy.id;
             if (!data.members.includes(deputy.id)) data.members.push(deputy.id);
@@ -862,23 +1089,73 @@ client.on('messageCreate', async (message) => {
                 if (ch) await ch.permissionOverwrites.edit(deputy.id, { ViewChannel: true, SendMessages: chId === data.chatId });
             }
 
-            return message.reply(`تم تعيين <@${deputy.id}> نائباً لمدير قروب **${oldName}**.`);
+            return message.reply(`تم تعيين <@${deputy.id}> نائباً لمدير قروب ${oldName}.`);
+        }
+
+        if (cmd === 'سحب-نائب-قروب' || cmd === 'سحب_نائب_قروب') {
+            const target = args[0] ? await resolveUser(guild, args[0]) : null;
+            const deputyId = target ? target.id : data.deputyId;
+            if (!deputyId || (target && target.id !== data.deputyId)) {
+                return message.reply('لا يوجد نائب مطابق لسحب النيابة منه.');
+            }
+
+            data.deputyId = null;
+            saveDB(db);
+
+            const voiceCh = guild.channels.cache.get(data.voiceId);
+            if (voiceCh) {
+                await voiceCh.permissionOverwrites.edit(deputyId, {
+                    MuteMembers: false,
+                    DeafenMembers: false,
+                    MoveMembers: false
+                }).catch(() => {});
+            }
+
+            return message.reply(`تم سحب صفة النائب من <@${deputyId}> في قروب ${oldName}.`);
         }
     }
 });
 
-// ================= التعامل مع أوامر السلاش والأزرار والنماذج =================
+// ================= التعامل مع أوامر السلاش والأزرار والنماذج والقوائم =================
 client.on('interactionCreate', async interaction => {
     const db = loadDB();
     const guild = interaction.guild;
     if (!guild) return;
 
+    // ---------------- أوامر السلاش (/) ----------------
     if (interaction.isChatInputCommand()) {
         const { commandName } = interaction;
 
         if (commandName === 'ليد-بورد') {
+            flushActiveVoiceSessionsForGuild(guild, db);
             const embed = buildTopGroupsLeaderboardEmbed(guild, db);
-            return interaction.reply({ embeds: [embed] });
+            const sent = await interaction.reply({ embeds: [embed], fetchReply: true });
+            db.globalLb = { channelId: sent.channel.id, messageId: sent.id };
+            saveDB(db);
+            return;
+        }
+
+        if (commandName === 'قروب') {
+            if (!isAdmin(interaction.member)) {
+                return interaction.reply({ content: 'هذا الأمر مخصص لرتبة dev و right hand والأدمنستريتر فقط.', ephemeral: true });
+            }
+            const payload = buildAdminGroupPanelPayload();
+            await interaction.channel.send(payload);
+            return interaction.reply({ content: 'تم إرسال لوحة تحكم الإدارة للقروبات.', ephemeral: true });
+        }
+
+        if (commandName === 'تحكم-قروبات') {
+            const userGroup = getUserGroup(db, interaction.user.id, 'leader');
+            if (!userGroup && !isAdmin(interaction.member)) {
+                return interaction.reply({ content: 'هذه اللوحة مخصصة لمدراء القروبات فقط.', ephemeral: true });
+            }
+            const targetGroup = userGroup || Object.entries(db.groups).map(([name, data]) => ({ name, data }))[0];
+            if (!targetGroup) {
+                return interaction.reply({ content: 'لا يوجد قروب مسجل حاليا.', ephemeral: true });
+            }
+            const payload = buildLeaderGroupPanelPayload(targetGroup.name, targetGroup.data);
+            await interaction.channel.send(payload);
+            return interaction.reply({ content: 'تم إرسال لوحة تحكم القروب.', ephemeral: true });
         }
 
         if (commandName === 'creategroup') {
@@ -906,12 +1183,12 @@ client.on('interactionCreate', async interaction => {
             }
             delete db.groups[name];
             saveDB(db);
-            return interaction.editReply(`تم حذف قروب **${name}** وروماته بالكامل.`);
+            return interaction.editReply(`تم حذف قروب ${name} وروماته بالكامل.`);
         }
 
         if (commandName === 'لوحة-قروب') {
             if (!isAdmin(interaction.member)) return interaction.reply({ content: 'هذا الأمر لرتبة dev و right hand والأدمنستريتر فقط.', ephemeral: true });
-            const payload = buildGroupPanelPayload();
+            const payload = buildPublicGroupPanelPayload();
             await interaction.channel.send(payload);
             return interaction.reply({ content: 'تم إرسال لوحة القروبات بنجاح.', ephemeral: true });
         }
@@ -942,7 +1219,7 @@ client.on('interactionCreate', async interaction => {
             };
             saveDB(db);
             await syncGroupLeaderboardChannel(guild, db, name);
-            return interaction.reply({ content: `تم ربط القروب القديم **${name}** بنظام البوت بنجاح.`, ephemeral: true });
+            return interaction.reply({ content: `تم ربط القروب القديم ${name} بنظام البوت بنجاح.`, ephemeral: true });
         }
 
         if (commandName === 'استدعاء-اداري') {
@@ -952,7 +1229,7 @@ client.on('interactionCreate', async interaction => {
             const chatCh = guild.channels.cache.get(userGroup.data.chatId);
             if (chatCh) {
                 await chatCh.send({
-                    content: `<@&${CONFIG.ROLE_HIGH_STAFF}> <@&${CONFIG.ROLE_MANAGEMENT}>\nتم استدعاء الإدارة بواسطة <@${interaction.user.id}> في قروب **${userGroup.name}**.\n**السبب:** ${reason}`
+                    content: `<@&${CONFIG.ROLE_HIGH_STAFF}> <@&${CONFIG.ROLE_MANAGEMENT}>\nتم استدعاء الإدارة بواسطة <@${interaction.user.id}> في قروب ${userGroup.name}.\nالسبب: ${reason}`
                 });
             }
             return interaction.reply({ content: 'تم إرسال نداء للإدارة بنجاح.', ephemeral: true });
@@ -976,7 +1253,7 @@ client.on('interactionCreate', async interaction => {
             delete db.groups[oldName];
             saveDB(db);
             await syncGroupLeaderboardChannel(guild, db, newName);
-            return interaction.reply({ content: `تم تغيير اسم القروب من **${oldName}** إلى **${newName}**.`, ephemeral: true });
+            return interaction.reply({ content: `تم تغيير اسم القروب من ${oldName} إلى ${newName}.`, ephemeral: true });
         }
 
         if (commandName === 'اضافة-عضو-للقروب') {
@@ -996,7 +1273,7 @@ client.on('interactionCreate', async interaction => {
                     });
                 }
             }
-            return interaction.reply({ content: `تمت إضافة <@${target.id}> إلى قروب **${oldName}** بنجاح.` });
+            return interaction.reply({ content: `تمت إضافة <@${target.id}> إلى قروب ${oldName} بنجاح.` });
         }
 
         if (commandName === 'طرد-عضو') {
@@ -1013,7 +1290,7 @@ client.on('interactionCreate', async interaction => {
             if (memberObj && memberObj.voice.channelId === data.voiceId) {
                 await memberObj.voice.disconnect().catch(() => {});
             }
-            return interaction.reply({ content: `تم طرد <@${target.id}> من قروب **${oldName}** وإخفاء الرومات عنه.` });
+            return interaction.reply({ content: `تم طرد <@${target.id}> من قروب ${oldName} وإخفاء الرومات عنه.` });
         }
 
         if (commandName === 'سجن') {
@@ -1022,7 +1299,7 @@ client.on('interactionCreate', async interaction => {
             const voiceCh = guild.channels.cache.get(data.voiceId);
             if (chatCh) await chatCh.permissionOverwrites.edit(target.id, { SendMessages: false });
             if (voiceCh) await voiceCh.permissionOverwrites.edit(target.id, { Speak: false });
-            return interaction.reply({ content: `تم سجن <@${target.id}> داخل القروب (منع الكتابة والتحدث).` });
+            return interaction.reply({ content: `تم سجن <@${target.id}> داخل القروب.` });
         }
 
         if (commandName === 'تايم-اوت') {
@@ -1036,7 +1313,7 @@ client.on('interactionCreate', async interaction => {
                 if (chatCh) await chatCh.permissionOverwrites.edit(target.id, { SendMessages: true }).catch(() => {});
                 if (voiceCh) await voiceCh.permissionOverwrites.edit(target.id, { Connect: true, Speak: true }).catch(() => {});
             }, minutes * 60 * 1000);
-            return interaction.reply({ content: `تم إعطاء <@${target.id}> تايم اوت داخل القروب لمدة **${minutes}** دقيقة.` });
+            return interaction.reply({ content: `تم إعطاء <@${target.id}> تايم اوت داخل القروب لمدة ${minutes} دقيقة.` });
         }
 
         if (commandName === 'صلاحية-لعضو') {
@@ -1085,27 +1362,270 @@ client.on('interactionCreate', async interaction => {
                 const ch = guild.channels.cache.get(chId);
                 if (ch) await ch.permissionOverwrites.edit(deputy.id, { ViewChannel: true, SendMessages: chId === data.chatId });
             }
-            return interaction.reply({ content: `تم تعيين <@${deputy.id}> نائباً لمدير قروب **${oldName}**.` });
+            return interaction.reply({ content: `تم تعيين <@${deputy.id}> نائباً لمدير قروب ${oldName}.` });
+        }
+
+        if (commandName === 'سحب-نائب-قروب') {
+            const target = interaction.options.getUser('deputy');
+            const deputyId = target ? target.id : data.deputyId;
+            if (!deputyId || (target && target.id !== data.deputyId)) {
+                return interaction.reply({ content: 'لا يوجد نائب مطابق لسحب النيابة منه.', ephemeral: true });
+            }
+            data.deputyId = null;
+            saveDB(db);
+            const voiceCh = guild.channels.cache.get(data.voiceId);
+            if (voiceCh) {
+                await voiceCh.permissionOverwrites.edit(deputyId, {
+                    MuteMembers: false,
+                    DeafenMembers: false,
+                    MoveMembers: false
+                }).catch(() => {});
+            }
+            return interaction.reply({ content: `تم سحب صفة النائب من <@${deputyId}> في قروب ${oldName}.` });
         }
     }
 
+    // ---------------- الأزرار ----------------
     if (interaction.isButton()) {
         const { customId } = interaction;
+
+        if (customId === 'admin_btn_create_group') {
+            if (!isAdmin(interaction.member)) {
+                return interaction.reply({ content: 'هذا الزر مخصص للإدارة فقط.', ephemeral: true });
+            }
+
+            const modal = new ModalBuilder()
+                .setCustomId('modal_admin_create_group')
+                .setTitle('إنشاء قروب جديد');
+
+            const nameInput = new TextInputBuilder()
+                .setCustomId('inp_group_name')
+                .setLabel('اسم القروب')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
+
+            const leaderInput = new TextInputBuilder()
+                .setCustomId('inp_leader_user')
+                .setLabel('يوزر أو آيدي مدير القروب')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
+
+            const deputyInput = new TextInputBuilder()
+                .setCustomId('inp_deputy_user')
+                .setLabel('يوزر أو آيدي النائب (اختياري)')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(false);
+
+            modal.addComponents(
+                new ActionRowBuilder().addComponents(nameInput),
+                new ActionRowBuilder().addComponents(leaderInput),
+                new ActionRowBuilder().addComponents(deputyInput)
+            );
+
+            return interaction.showModal(modal);
+        }
+
+        if (customId === 'admin_btn_delete_group') {
+            if (!isAdmin(interaction.member)) {
+                return interaction.reply({ content: 'هذا الزر مخصص للإدارة فقط.', ephemeral: true });
+            }
+            const groupNames = Object.keys(db.groups);
+            if (groupNames.length === 0) {
+                return interaction.reply({ content: 'لا توجد قروبات مسجلة لحذفها.', ephemeral: true });
+            }
+
+            const selectMenu = new StringSelectMenuBuilder()
+                .setCustomId('select_admin_delete_group')
+                .setPlaceholder('اختر القروب المراد حذفه')
+                .addOptions(
+                    groupNames.slice(0, 25).map(name => ({
+                        label: name,
+                        value: name,
+                        description: `حذف قروب ${name} وروماته`
+                    }))
+                );
+
+            const row = new ActionRowBuilder().addComponents(selectMenu);
+            return interaction.reply({ content: 'حدد القروب المراد حذفه:', components: [row], ephemeral: true });
+        }
+
+        if (customId === 'admin_btn_register_old') {
+            if (!isAdmin(interaction.member)) {
+                return interaction.reply({ content: 'هذا الزر مخصص للإدارة فقط.', ephemeral: true });
+            }
+
+            const modal = new ModalBuilder()
+                .setCustomId('modal_admin_register_old')
+                .setTitle('تسجيل قروب قديم');
+
+            const nameInput = new TextInputBuilder()
+                .setCustomId('inp_old_name')
+                .setLabel('اسم القروب')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
+
+            const leaderInput = new TextInputBuilder()
+                .setCustomId('inp_old_leader')
+                .setLabel('يوزر أو آيدي مدير القروب')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
+
+            const chatInput = new TextInputBuilder()
+                .setCustomId('inp_old_chat')
+                .setLabel('روم الشات (#شات أو آيدي الروم)')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
+
+            const voiceInput = new TextInputBuilder()
+                .setCustomId('inp_old_voice')
+                .setLabel('روم الفويس (اسم/آيدي/منشن الروم)')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
+
+            const lbInput = new TextInputBuilder()
+                .setCustomId('inp_old_lb')
+                .setLabel('روم الليدربورد (#روم أو آيدي الروم)')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
+
+            modal.addComponents(
+                new ActionRowBuilder().addComponents(nameInput),
+                new ActionRowBuilder().addComponents(leaderInput),
+                new ActionRowBuilder().addComponents(chatInput),
+                new ActionRowBuilder().addComponents(voiceInput),
+                new ActionRowBuilder().addComponents(lbInput)
+            );
+
+            return interaction.showModal(modal);
+        }
+
+        if (customId === 'admin_btn_sync_lb') {
+            if (!isAdmin(interaction.member)) {
+                return interaction.reply({ content: 'هذا الزر مخصص للإدارة فقط.', ephemeral: true });
+            }
+            await interaction.deferReply({ ephemeral: true });
+            await syncAllLeaderboards(guild);
+            return interaction.editReply('تم تحديث رسائل الليدربورد فورا (ويتم تحديثها تلقائيا كل دقيقتين).');
+        }
+
+        if (customId.startsWith('mgr_btn_')) {
+            const userGroup = getUserGroup(db, interaction.user.id, 'leader');
+            if (!userGroup && !isAdmin(interaction.member)) {
+                return interaction.reply({ content: 'هذه الأزرار مخصصة لمدير القروب فقط.', ephemeral: true });
+            }
+            const activeGroup = userGroup || Object.entries(db.groups).map(([name, data]) => ({ name, data }))[0];
+            if (!activeGroup) {
+                return interaction.reply({ content: 'لا يوجد قروب نشط حاليا.', ephemeral: true });
+            }
+
+            if (customId === 'mgr_btn_add_member') {
+                const menu = new UserSelectMenuBuilder()
+                    .setCustomId(`mgr_select_add_${activeGroup.name}`)
+                    .setPlaceholder('اختر العضو لإضافته إلى القروب')
+                    .setMinValues(1)
+                    .setMaxValues(1);
+                return interaction.reply({ content: 'اختر العضو من قائمة أعضاء السيرفر:', components: [new ActionRowBuilder().addComponents(menu)], ephemeral: true });
+            }
+
+            if (customId === 'mgr_btn_kick_member') {
+                const menu = new UserSelectMenuBuilder()
+                    .setCustomId(`mgr_select_kick_${activeGroup.name}`)
+                    .setPlaceholder('اختر العضو لطرده من القروب')
+                    .setMinValues(1)
+                    .setMaxValues(1);
+                return interaction.reply({ content: 'اختر العضو من قائمة أعضاء السيرفر:', components: [new ActionRowBuilder().addComponents(menu)], ephemeral: true });
+            }
+
+            if (customId === 'mgr_btn_set_deputy') {
+                const menu = new UserSelectMenuBuilder()
+                    .setCustomId(`mgr_select_deputy_${activeGroup.name}`)
+                    .setPlaceholder('اختر العضو لتعيينه نائبا للقروب')
+                    .setMinValues(1)
+                    .setMaxValues(1);
+                return interaction.reply({ content: 'اختر النائب من قائمة أعضاء السيرفر:', components: [new ActionRowBuilder().addComponents(menu)], ephemeral: true });
+            }
+
+            if (customId === 'mgr_btn_remove_deputy') {
+                const menu = new UserSelectMenuBuilder()
+                    .setCustomId(`mgr_select_rmdeputy_${activeGroup.name}`)
+                    .setPlaceholder('اختر العضو لسحب النيابة منه')
+                    .setMinValues(1)
+                    .setMaxValues(1);
+                return interaction.reply({ content: 'اختر العضو لسحب صفة النائب منه:', components: [new ActionRowBuilder().addComponents(menu)], ephemeral: true });
+            }
+
+            if (customId === 'mgr_btn_perm_member') {
+                const menu = new UserSelectMenuBuilder()
+                    .setCustomId(`mgr_select_perm_${activeGroup.name}`)
+                    .setPlaceholder('اختر العضو لمنحه صلاحية إضافية')
+                    .setMinValues(1)
+                    .setMaxValues(1);
+                return interaction.reply({ content: 'اختر العضو من قائمة أعضاء السيرفر:', components: [new ActionRowBuilder().addComponents(menu)], ephemeral: true });
+            }
+
+            if (customId === 'mgr_btn_jail_member') {
+                const menu = new UserSelectMenuBuilder()
+                    .setCustomId(`mgr_select_jail_${activeGroup.name}`)
+                    .setPlaceholder('اختر العضو لتطبيق السجن / التايم اوت عليه')
+                    .setMinValues(1)
+                    .setMaxValues(1);
+                return interaction.reply({ content: 'اختر العضو من قائمة أعضاء السيرفر:', components: [new ActionRowBuilder().addComponents(menu)], ephemeral: true });
+            }
+
+            if (customId === 'mgr_btn_rename') {
+                const modal = new ModalBuilder()
+                    .setCustomId(`mgr_modal_rename_${activeGroup.name}`)
+                    .setTitle('تغيير اسم القروب');
+                const inp = new TextInputBuilder()
+                    .setCustomId('inp_new_group_name')
+                    .setLabel('الاسم الجديد للقروب')
+                    .setStyle(TextInputStyle.Short)
+                    .setRequired(true);
+                modal.addComponents(new ActionRowBuilder().addComponents(inp));
+                return interaction.showModal(modal);
+            }
+
+            if (customId === 'mgr_btn_lock_chat' || customId === 'mgr_btn_unlock_chat') {
+                const isLock = customId === 'mgr_btn_lock_chat';
+                const chatCh = guild.channels.cache.get(activeGroup.data.chatId);
+                if (chatCh) {
+                    for (const mId of activeGroup.data.members) {
+                        if (mId !== activeGroup.data.leaderId && mId !== activeGroup.data.deputyId) {
+                            await chatCh.permissionOverwrites.edit(mId, { SendMessages: !isLock }).catch(() => {});
+                        }
+                    }
+                }
+                return interaction.reply({ content: isLock ? 'تم قفل الدردشة عن أعضاء القروب.' : 'تم فتح الدردشة لأعضاء القروب.', ephemeral: true });
+            }
+
+            if (customId === 'mgr_btn_call_staff') {
+                const modal = new ModalBuilder()
+                    .setCustomId(`mgr_modal_call_${activeGroup.name}`)
+                    .setTitle('استدعاء إداري');
+                const inp = new TextInputBuilder()
+                    .setCustomId('inp_call_reason')
+                    .setLabel('سبب الاستدعاء')
+                    .setStyle(TextInputStyle.Paragraph)
+                    .setRequired(true);
+                modal.addComponents(new ActionRowBuilder().addComponents(inp));
+                return interaction.showModal(modal);
+            }
+        }
 
         if (customId === 'btn_list_groups') {
             const groupNames = Object.keys(db.groups);
             if (groupNames.length === 0) {
-                return interaction.reply({ content: 'لا توجد قروبات مسجلة حالياً.', ephemeral: true });
+                return interaction.reply({ content: 'لا توجد قروبات مسجلة حاليا.', ephemeral: true });
             }
 
             const listText = groupNames.map((gName, index) => {
                 const g = db.groups[gName];
                 const st = calculateGroupScore(g);
-                return `**${index + 1}. ${gName}** — **${st.score}** نقطة\nالمدير: <@${g.leaderId}> | الأعضاء: ${g.members.length} | الرسائل: ${st.totalMessages}`;
+                return `${index + 1}. ${gName} - ${st.score} نقطة\nالمدير: <@${g.leaderId}> | الأعضاء: ${g.members.length} | الرسائل: ${st.totalMessages}`;
             }).join('\n\n');
 
             const embed = new EmbedBuilder()
-                .setColor('#1a1a1a')
+                .setColor('#141414')
                 .setTitle('قائمة القروبات المتاحة في السيرفر')
                 .setDescription(listText);
 
@@ -1115,14 +1635,14 @@ client.on('interactionCreate', async interaction => {
         if (customId === 'btn_join_request') {
             const groupNames = Object.keys(db.groups);
             if (groupNames.length === 0) {
-                return interaction.reply({ content: 'لا توجد قروبات متاحة للتقديم حالياً.', ephemeral: true });
+                return interaction.reply({ content: 'لا توجد قروبات متاحة للتقديم حاليا.', ephemeral: true });
             }
 
             const selectMenu = new StringSelectMenuBuilder()
                 .setCustomId('select_group_to_join')
                 .setPlaceholder('اختر القروب الذي ترغب بالانضمام إليه')
                 .addOptions(
-                    groupNames.map(name => ({
+                    groupNames.slice(0, 25).map(name => ({
                         label: name,
                         value: name,
                         description: `التقديم للانضمام إلى قروب ${name}`
@@ -1133,6 +1653,38 @@ client.on('interactionCreate', async interaction => {
             return interaction.reply({ content: 'حدد القروب المطلوب:', components: [row], ephemeral: true });
         }
 
+        if (customId === 'btn_create_group_ticket') {
+            const modal = new ModalBuilder()
+                .setCustomId('modal_ticket_create_group')
+                .setTitle('طلب إنشاء قروب جديد');
+
+            const groupNameInput = new TextInputBuilder()
+                .setCustomId('inp_req_group_name')
+                .setLabel('اسم القروب المطلوب')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
+
+            const leaderUserInput = new TextInputBuilder()
+                .setCustomId('inp_req_leader_user')
+                .setLabel('يوزر أو آيدي المدير')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
+
+            const notesInput = new TextInputBuilder()
+                .setCustomId('inp_req_notes')
+                .setLabel('تفاصيل إضافية (اختياري)')
+                .setStyle(TextInputStyle.Paragraph)
+                .setRequired(false);
+
+            modal.addComponents(
+                new ActionRowBuilder().addComponents(groupNameInput),
+                new ActionRowBuilder().addComponents(leaderUserInput),
+                new ActionRowBuilder().addComponents(notesInput)
+            );
+
+            return interaction.showModal(modal);
+        }
+
         if (customId.startsWith('accept_req_') || customId.startsWith('reject_req_')) {
             const parts = customId.split('_');
             const action = parts[0];
@@ -1140,9 +1692,9 @@ client.on('interactionCreate', async interaction => {
             const groupName = parts.slice(3).join('_');
 
             const group = db.groups[groupName];
-            if (!group) return interaction.reply({ content: 'هذا القروب لم يعد موجوداً.', ephemeral: true });
+            if (!group) return interaction.reply({ content: 'هذا القروب لم يعد موجودا.', ephemeral: true });
 
-            if (interaction.user.id !== group.leaderId && interaction.user.id !== group.deputyId) {
+            if (interaction.user.id !== group.leaderId && interaction.user.id !== group.deputyId && !isAdmin(interaction.member)) {
                 return interaction.reply({ content: 'فقط مدير القروب أو نائبه يمكنهم قبول أو رفض الطلبات.', ephemeral: true });
             }
 
@@ -1168,25 +1720,309 @@ client.on('interactionCreate', async interaction => {
                 }
 
                 try {
-                    await applicant.send(`تم موافقة على طلبك والانضمام الي قروب **${groupName}**`);
+                    await applicant.send(`تمت الموافقة على طلبك والانضمام إلى قروب ${groupName}`);
                 } catch (err) {
                     const chatCh = guild.channels.cache.get(group.chatId);
                     if (chatCh) {
-                        await chatCh.send(`<@${applicantId}> تم موافقه طلبك للانضمام منور 🤍`);
+                        await chatCh.send(`<@${applicantId}> تم قبول طلب انضمامك إلى القروب.`);
                     }
                 }
 
                 await interaction.update({ content: `تم قبول طلب <@${applicantId}> بواسطة <@${interaction.user.id}>.`, components: [] });
             } else {
                 try {
-                    await applicant.send(`تم رفض طلبك للانضمام الي القروب **${groupName}**`);
+                    await applicant.send(`تم رفض طلبك للانضمام إلى قروب ${groupName}`);
                 } catch (err) {}
 
                 await interaction.update({ content: `تم رفض طلب <@${applicantId}> بواسطة <@${interaction.user.id}>.`, components: [] });
             }
         }
 
-        if (customId === 'btn_create_group_ticket') {
+        if (customId.startsWith('ticket_claim_')) {
+            const isStaff = interaction.member.roles.cache.has(CONFIG.ROLE_HIGH_STAFF) ||
+                            interaction.member.roles.cache.has(CONFIG.ROLE_MANAGEMENT) ||
+                            isAdmin(interaction.member);
+            if (!isStaff) return interaction.reply({ content: 'هذا الزر للإدارة فقط.', ephemeral: true });
+
+            await interaction.reply({ content: `تم استلام التذكرة بواسطة الإداري <@${interaction.user.id}>.` });
+        }
+
+        if (customId.startsWith('ticket_close_')) {
+            const openerId = customId.split('_')[2];
+            await interaction.channel.permissionOverwrites.edit(openerId, { ViewChannel: false });
+            await interaction.reply({ content: 'تم إغلاق الصفحة وإخفاء التذكرة عن العضو.' });
+        }
+
+        if (customId === 'ticket_delete') {
+            await interaction.reply({ content: 'جاري حذف التذكرة خلال 3 ثوان...' });
+            setTimeout(() => interaction.channel.delete().catch(() => {}), 3000);
+        }
+    }
+
+    // ---------------- قوائم اختيار الأعضاء (UserSelectMenu) ----------------
+    if (interaction.isUserSelectMenu()) {
+        const selectedUserId = interaction.values[0];
+        const targetUser = await guild.members.fetch(selectedUserId).then(m => m.user).catch(() => null);
+        if (!targetUser) return interaction.reply({ content: 'تعذر العثور على العضو.', ephemeral: true });
+
+        if (interaction.customId.startsWith('mgr_select_add_')) {
+            const groupName = interaction.customId.replace('mgr_select_add_', '');
+            const group = db.groups[groupName];
+            if (!group) return interaction.reply({ content: 'القروب غير موجود.', ephemeral: true });
+
+            if (!group.members.includes(targetUser.id)) {
+                group.members.push(targetUser.id);
+                saveDB(db);
+            }
+            for (const chId of [group.chatId, group.voiceId, group.lbId]) {
+                const ch = guild.channels.cache.get(chId);
+                if (ch) {
+                    await ch.permissionOverwrites.edit(targetUser.id, {
+                        ViewChannel: true,
+                        SendMessages: chId === group.lbId ? false : true,
+                        Connect: true,
+                        Speak: true
+                    });
+                }
+            }
+            return interaction.reply({ content: `تمت إضافة <@${targetUser.id}> إلى قروب ${groupName}.`, ephemeral: true });
+        }
+
+        if (interaction.customId.startsWith('mgr_select_kick_')) {
+            const groupName = interaction.customId.replace('mgr_select_kick_', '');
+            const group = db.groups[groupName];
+            if (!group) return interaction.reply({ content: 'القروب غير موجود.', ephemeral: true });
+            if (targetUser.id === group.leaderId) return interaction.reply({ content: 'لا يمكن طرد مدير القروب.', ephemeral: true });
+
+            group.members = group.members.filter(id => id !== targetUser.id);
+            if (group.deputyId === targetUser.id) group.deputyId = null;
+            saveDB(db);
+
+            for (const chId of [group.chatId, group.voiceId, group.lbId]) {
+                const ch = guild.channels.cache.get(chId);
+                if (ch) await ch.permissionOverwrites.delete(targetUser.id).catch(() => {});
+            }
+            const memberObj = await guild.members.fetch(targetUser.id).catch(() => null);
+            if (memberObj && memberObj.voice.channelId === group.voiceId) {
+                await memberObj.voice.disconnect().catch(() => {});
+            }
+            return interaction.reply({ content: `تم طرد <@${targetUser.id}> من قروب ${groupName}.`, ephemeral: true });
+        }
+
+        if (interaction.customId.startsWith('mgr_select_deputy_')) {
+            const groupName = interaction.customId.replace('mgr_select_deputy_', '');
+            const group = db.groups[groupName];
+            if (!group) return interaction.reply({ content: 'القروب غير موجود.', ephemeral: true });
+
+            group.deputyId = targetUser.id;
+            if (!group.members.includes(targetUser.id)) group.members.push(targetUser.id);
+            saveDB(db);
+
+            const voiceCh = guild.channels.cache.get(group.voiceId);
+            if (voiceCh) {
+                await voiceCh.permissionOverwrites.edit(targetUser.id, {
+                    ViewChannel: true,
+                    Connect: true,
+                    Speak: true,
+                    MuteMembers: true,
+                    DeafenMembers: true,
+                    MoveMembers: true
+                });
+            }
+            for (const chId of [group.chatId, group.lbId]) {
+                const ch = guild.channels.cache.get(chId);
+                if (ch) await ch.permissionOverwrites.edit(targetUser.id, { ViewChannel: true, SendMessages: chId === group.chatId });
+            }
+            return interaction.reply({ content: `تم تعيين <@${targetUser.id}> نائبا لقروب ${groupName}.`, ephemeral: true });
+        }
+
+        if (interaction.customId.startsWith('mgr_select_rmdeputy_')) {
+            const groupName = interaction.customId.replace('mgr_select_rmdeputy_', '');
+            const group = db.groups[groupName];
+            if (!group) return interaction.reply({ content: 'القروب غير موجود.', ephemeral: true });
+            if (group.deputyId !== targetUser.id) {
+                return interaction.reply({ content: 'هذا العضو ليس نائبا حاليا لهذا القروب.', ephemeral: true });
+            }
+
+            group.deputyId = null;
+            saveDB(db);
+
+            const voiceCh = guild.channels.cache.get(group.voiceId);
+            if (voiceCh) {
+                await voiceCh.permissionOverwrites.edit(targetUser.id, {
+                    MuteMembers: false,
+                    DeafenMembers: false,
+                    MoveMembers: false
+                }).catch(() => {});
+            }
+            return interaction.reply({ content: `تم سحب صفة النائب من <@${targetUser.id}> في قروب ${groupName}.`, ephemeral: true });
+        }
+
+        if (interaction.customId.startsWith('mgr_select_perm_')) {
+            const groupName = interaction.customId.replace('mgr_select_perm_', '');
+            const group = db.groups[groupName];
+            if (!group) return interaction.reply({ content: 'القروب غير موجود.', ephemeral: true });
+
+            const chatCh = guild.channels.cache.get(group.chatId);
+            if (chatCh) {
+                await chatCh.permissionOverwrites.edit(targetUser.id, {
+                    AttachFiles: true,
+                    EmbedLinks: true,
+                    ManageMessages: true
+                });
+            }
+            return interaction.reply({ content: `تم منح <@${targetUser.id}> صلاحيات إضافية في شات القروب.`, ephemeral: true });
+        }
+
+        if (interaction.customId.startsWith('mgr_select_jail_')) {
+            const groupName = interaction.customId.replace('mgr_select_jail_', '');
+            const group = db.groups[groupName];
+            if (!group) return interaction.reply({ content: 'القروب غير موجود.', ephemeral: true });
+
+            const chatCh = guild.channels.cache.get(group.chatId);
+            const voiceCh = guild.channels.cache.get(group.voiceId);
+            if (chatCh) await chatCh.permissionOverwrites.edit(targetUser.id, { SendMessages: false });
+            if (voiceCh) await voiceCh.permissionOverwrites.edit(targetUser.id, { Speak: false });
+
+            return interaction.reply({ content: `تم تطبيق السجن / التايم اوت على <@${targetUser.id}> داخل القروب.`, ephemeral: true });
+        }
+    }
+
+    // ---------------- قوائم الاختيار النصية (StringSelectMenu) ----------------
+    if (interaction.isStringSelectMenu()) {
+        if (interaction.customId === 'select_admin_delete_group') {
+            if (!isAdmin(interaction.member)) return interaction.reply({ content: 'غير مصرح لك.', ephemeral: true });
+            const name = interaction.values[0];
+            const group = db.groups[name];
+            if (!group) return interaction.reply({ content: 'القروب غير موجود.', ephemeral: true });
+
+            await interaction.deferReply({ ephemeral: true });
+            for (const chId of [group.chatId, group.voiceId, group.lbId]) {
+                const ch = guild.channels.cache.get(chId);
+                if (ch) await ch.delete().catch(() => {});
+            }
+            delete db.groups[name];
+            saveDB(db);
+            return interaction.editReply(`تم حذف قروب ${name} وروماته بالكامل.`);
+        }
+
+        if (interaction.customId === 'select_group_to_join') {
+            const selectedGroup = interaction.values[0];
+
+            const modal = new ModalBuilder()
+                .setCustomId(`modal_join_${selectedGroup}`)
+                .setTitle(`طلب انضمام: ${selectedGroup}`);
+
+            const nameInput = new TextInputBuilder()
+                .setCustomId('inp_name')
+                .setLabel('الاسم')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
+
+            const ageInput = new TextInputBuilder()
+                .setCustomId('inp_age')
+                .setLabel('العمر')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
+
+            const reasonInput = new TextInputBuilder()
+                .setCustomId('inp_reason')
+                .setLabel('سبب الانضمام')
+                .setStyle(TextInputStyle.Paragraph)
+                .setRequired(true);
+
+            const micInput = new TextInputBuilder()
+                .setCustomId('inp_mic')
+                .setLabel('هل تقدر تفتح مايك؟')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
+
+            const sourceInput = new TextInputBuilder()
+                .setCustomId('inp_source')
+                .setLabel('كيف عرفت القروب؟')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
+
+            modal.addComponents(
+                new ActionRowBuilder().addComponents(nameInput),
+                new ActionRowBuilder().addComponents(ageInput),
+                new ActionRowBuilder().addComponents(reasonInput),
+                new ActionRowBuilder().addComponents(micInput),
+                new ActionRowBuilder().addComponents(sourceInput)
+            );
+
+            await interaction.showModal(modal);
+        }
+    }
+
+    // ---------------- النماذج المنبثقة (ModalSubmit) ----------------
+    if (interaction.isModalSubmit()) {
+        if (interaction.customId === 'modal_admin_create_group') {
+            if (!isAdmin(interaction.member)) return interaction.reply({ content: 'غير مصرح لك.', ephemeral: true });
+            await interaction.deferReply({ ephemeral: true });
+
+            const groupName = interaction.fields.getTextInputValue('inp_group_name').trim();
+            const leaderRaw = interaction.fields.getTextInputValue('inp_leader_user').trim();
+            const deputyRaw = interaction.fields.getTextInputValue('inp_deputy_user').trim();
+
+            const leader = await resolveUser(guild, leaderRaw);
+            if (!leader) {
+                return interaction.editReply('لم يتم العثور على المدير في السيرفر، تأكد من اليوزر أو الآيدي.');
+            }
+            const deputy = deputyRaw ? await resolveUser(guild, deputyRaw) : null;
+
+            const res = await handleCreateGroup(guild, db, groupName, leader, deputy);
+            return interaction.editReply(res.message);
+        }
+
+        if (interaction.customId === 'modal_admin_register_old') {
+            if (!isAdmin(interaction.member)) return interaction.reply({ content: 'غير مصرح لك.', ephemeral: true });
+            await interaction.deferReply({ ephemeral: true });
+
+            const name = interaction.fields.getTextInputValue('inp_old_name').trim();
+            const leaderRaw = interaction.fields.getTextInputValue('inp_old_leader').trim();
+            const chatRaw = interaction.fields.getTextInputValue('inp_old_chat').trim();
+            const voiceRaw = interaction.fields.getTextInputValue('inp_old_voice').trim();
+            const lbRaw = interaction.fields.getTextInputValue('inp_old_lb').trim();
+
+            const leader = await resolveUser(guild, leaderRaw);
+            const chat = resolveChannel(guild, chatRaw);
+            const voice = resolveChannel(guild, voiceRaw);
+            const lb = resolveChannel(guild, lbRaw);
+
+            if (!name || !leader || !chat || !voice || !lb) {
+                return interaction.editReply('تأكد من صحة اسم القروب والمدير والرومات الثلاثة (الشات، الفويس، الليدربورد).');
+            }
+
+            db.groups[name] = {
+                leaderId: leader.id,
+                deputyId: null,
+                members: [leader.id],
+                chatId: chat.id,
+                voiceId: voice.id,
+                lbId: lb.id,
+                stats: {},
+                analytics: {
+                    totalMessages: 0,
+                    voiceJoins: 0,
+                    voiceMinutes: 0,
+                    activeUsers: {},
+                    lbMessageId: null
+                }
+            };
+            saveDB(db);
+            await syncGroupLeaderboardChannel(guild, db, name);
+
+            return interaction.editReply(`تم تسجيل القروب القديم ${name} وربط الرومات الثلاثة بنجاح.`);
+        }
+
+        if (interaction.customId === 'modal_ticket_create_group') {
+            await interaction.deferReply({ ephemeral: true });
+
+            const reqGroupName = interaction.fields.getTextInputValue('inp_req_group_name').trim();
+            const reqLeaderRaw = interaction.fields.getTextInputValue('inp_req_leader_user').trim();
+            const reqNotes = interaction.fields.getTextInputValue('inp_req_notes').trim();
+
             const catTickets = guild.channels.cache.find(c => c.name.toLowerCase().includes('ticket') && c.type === ChannelType.GuildCategory);
             const adminRoleIds = getAdminRoleIds(guild);
 
@@ -1207,9 +2043,14 @@ client.on('interactionCreate', async interaction => {
             });
 
             const embed = new EmbedBuilder()
-                .setColor('#1a1a1a')
+                .setColor('#141414')
                 .setTitle('تذكرة طلب إنشاء قروب')
-                .setDescription(`صاحب الطلب: <@${interaction.user.id}>\nيرجى انتظار استلام التذكرة من قبل الإدارة.`);
+                .setDescription(`مقدم الطلب: <@${interaction.user.id}>`)
+                .addFields(
+                    { name: 'اسم القروب المطلوب', value: reqGroupName || 'غير محدد', inline: true },
+                    { name: 'المدير المطلوب', value: reqLeaderRaw || 'غير محدد', inline: true },
+                    { name: 'ملاحظات', value: reqNotes || 'لا توجد ملاحظات', inline: false }
+                );
 
             const row = new ActionRowBuilder().addComponents(
                 new ButtonBuilder()
@@ -1232,120 +2073,91 @@ client.on('interactionCreate', async interaction => {
                 components: [row]
             });
 
-            return interaction.reply({ content: `تم فتح تذكرتك بنجاح: <#${ticketChannel.id}>`, ephemeral: true });
+            return interaction.editReply(`تم فتح تذكرتك بنجاح: <#${ticketChannel.id}>`);
         }
 
-        if (customId.startsWith('ticket_claim_')) {
-            const isStaff = interaction.member.roles.cache.has(CONFIG.ROLE_HIGH_STAFF) ||
-                            interaction.member.roles.cache.has(CONFIG.ROLE_MANAGEMENT) ||
-                            isAdmin(interaction.member);
-            if (!isStaff) return interaction.reply({ content: 'هذا الزر للإدارة فقط.', ephemeral: true });
+        if (interaction.customId.startsWith('mgr_modal_rename_')) {
+            const oldName = interaction.customId.replace('mgr_modal_rename_', '');
+            const data = db.groups[oldName];
+            if (!data) return interaction.reply({ content: 'القروب غير موجود.', ephemeral: true });
 
-            await interaction.reply({ content: `تم استلام التذكرة بواسطة الإداري <@${interaction.user.id}>.` });
+            const newName = interaction.fields.getTextInputValue('inp_new_group_name').trim();
+            if (!newName) return interaction.reply({ content: 'يرجى إدخال اسم جديد.', ephemeral: true });
+
+            const chatCh = guild.channels.cache.get(data.chatId);
+            const voiceCh = guild.channels.cache.get(data.voiceId);
+            const lbCh = guild.channels.cache.get(data.lbId);
+
+            if (chatCh) await chatCh.setName(`${newName}・chat`);
+            if (voiceCh) await voiceCh.setName(newName);
+            if (lbCh) await lbCh.setName(`leaderboard-group-${newName}`);
+
+            db.groups[newName] = data;
+            delete db.groups[oldName];
+            saveDB(db);
+            await syncGroupLeaderboardChannel(guild, db, newName);
+
+            return interaction.reply({ content: `تم تغيير اسم القروب من ${oldName} إلى ${newName}.`, ephemeral: true });
         }
 
-        if (customId.startsWith('ticket_close_')) {
-            const openerId = customId.split('_')[2];
-            await interaction.channel.permissionOverwrites.edit(openerId, { ViewChannel: false });
-            await interaction.reply({ content: 'تم إغلاق الصفحة وإخفاء التذكرة عن العضو (ظاهرة للإدارة فقط).' });
+        if (interaction.customId.startsWith('mgr_modal_call_')) {
+            const groupName = interaction.customId.replace('mgr_modal_call_', '');
+            const data = db.groups[groupName];
+            if (!data) return interaction.reply({ content: 'القروب غير موجود.', ephemeral: true });
+
+            const reason = interaction.fields.getTextInputValue('inp_call_reason').trim();
+            const chatCh = guild.channels.cache.get(data.chatId);
+            if (chatCh) {
+                await chatCh.send({
+                    content: `<@&${CONFIG.ROLE_HIGH_STAFF}> <@&${CONFIG.ROLE_MANAGEMENT}>\nتم استدعاء الإدارة بواسطة <@${interaction.user.id}> في قروب ${groupName}.\nالسبب: ${reason}`
+                });
+            }
+            return interaction.reply({ content: 'تم إرسال نداء الاستدعاء الإداري بنجاح.', ephemeral: true });
         }
 
-        if (customId === 'ticket_delete') {
-            await interaction.reply({ content: 'جاري حذف التذكرة خلال 3 ثوانٍ...' });
-            setTimeout(() => interaction.channel.delete().catch(() => {}), 3000);
-        }
-    }
+        if (interaction.customId.startsWith('modal_join_')) {
+            const groupName = interaction.customId.replace('modal_join_', '');
+            const group = db.groups[groupName];
 
-    if (interaction.isStringSelectMenu() && interaction.customId === 'select_group_to_join') {
-        const selectedGroup = interaction.values[0];
+            if (!group) return interaction.reply({ content: 'القروب غير موجود.', ephemeral: true });
 
-        const modal = new ModalBuilder()
-            .setCustomId(`modal_join_${selectedGroup}`)
-            .setTitle(`طلب انضمام: ${selectedGroup}`);
+            const name = interaction.fields.getTextInputValue('inp_name');
+            const age = interaction.fields.getTextInputValue('inp_age');
+            const reason = interaction.fields.getTextInputValue('inp_reason');
+            const mic = interaction.fields.getTextInputValue('inp_mic');
+            const source = interaction.fields.getTextInputValue('inp_source');
 
-        const nameInput = new TextInputBuilder()
-            .setCustomId('inp_name')
-            .setLabel('الاسم')
-            .setStyle(TextInputStyle.Short)
-            .setRequired(true);
+            const embed = new EmbedBuilder()
+                .setColor('#141414')
+                .setTitle(`طلب انضمام جديد إلى قروب ${groupName}`)
+                .setDescription(`مقدم الطلب: <@${interaction.user.id}>`)
+                .addFields(
+                    { name: 'الاسم', value: name, inline: true },
+                    { name: 'العمر', value: age, inline: true },
+                    { name: 'هل تقدر تفتح مايك؟', value: mic, inline: true },
+                    { name: 'كيف عرفت القروب؟', value: source, inline: false },
+                    { name: 'سبب الانضمام', value: reason, inline: false }
+                );
 
-        const ageInput = new TextInputBuilder()
-            .setCustomId('inp_age')
-            .setLabel('العمر')
-            .setStyle(TextInputStyle.Short)
-            .setRequired(true);
-
-        const reasonInput = new TextInputBuilder()
-            .setCustomId('inp_reason')
-            .setLabel('سبب الانضمام')
-            .setStyle(TextInputStyle.Paragraph)
-            .setRequired(true);
-
-        const micInput = new TextInputBuilder()
-            .setCustomId('inp_mic')
-            .setLabel('هل تقدر تفتح مايك؟')
-            .setStyle(TextInputStyle.Short)
-            .setRequired(true);
-
-        const sourceInput = new TextInputBuilder()
-            .setCustomId('inp_source')
-            .setLabel('كيف عرفت القروب؟')
-            .setStyle(TextInputStyle.Short)
-            .setRequired(true);
-
-        modal.addComponents(
-            new ActionRowBuilder().addComponents(nameInput),
-            new ActionRowBuilder().addComponents(ageInput),
-            new ActionRowBuilder().addComponents(reasonInput),
-            new ActionRowBuilder().addComponents(micInput),
-            new ActionRowBuilder().addComponents(sourceInput)
-        );
-
-        await interaction.showModal(modal);
-    }
-
-    if (interaction.isModalSubmit() && interaction.customId.startsWith('modal_join_')) {
-        const groupName = interaction.customId.replace('modal_join_', '');
-        const group = db.groups[groupName];
-
-        if (!group) return interaction.reply({ content: 'القروب غير موجود.', ephemeral: true });
-
-        const name = interaction.fields.getTextInputValue('inp_name');
-        const age = interaction.fields.getTextInputValue('inp_age');
-        const reason = interaction.fields.getTextInputValue('inp_reason');
-        const mic = interaction.fields.getTextInputValue('inp_mic');
-        const source = interaction.fields.getTextInputValue('inp_source');
-
-        const embed = new EmbedBuilder()
-            .setColor('#1a1a1a')
-            .setTitle(`طلب انضمام جديد إلى قروب ${groupName}`)
-            .setDescription(`مقدم الطلب: <@${interaction.user.id}>`)
-            .addFields(
-                { name: 'الاسم', value: name, inline: true },
-                { name: 'العمر', value: age, inline: true },
-                { name: 'هل تقدر تفتح مايك؟', value: mic, inline: true },
-                { name: 'كيف عرفت القروب؟', value: source, inline: false },
-                { name: 'سبب الانضمام', value: reason, inline: false }
+            const row = new ActionRowBuilder().addComponents(
+                new ButtonBuilder()
+                    .setCustomId(`accept_req_${interaction.user.id}_${groupName}`)
+                    .setLabel('تاكيد')
+                    .setStyle(ButtonStyle.Secondary),
+                new ButtonBuilder()
+                    .setCustomId(`reject_req_${interaction.user.id}_${groupName}`)
+                    .setLabel('رفض')
+                    .setStyle(ButtonStyle.Secondary)
             );
 
-        const row = new ActionRowBuilder().addComponents(
-            new ButtonBuilder()
-                .setCustomId(`accept_req_${interaction.user.id}_${groupName}`)
-                .setLabel('تاكيد')
-                .setStyle(ButtonStyle.Secondary),
-            new ButtonBuilder()
-                .setCustomId(`reject_req_${interaction.user.id}_${groupName}`)
-                .setLabel('رفض')
-                .setStyle(ButtonStyle.Secondary)
-        );
+            const chatCh = guild.channels.cache.get(group.chatId);
+            if (chatCh) {
+                const mentions = `<@${group.leaderId}> ${group.deputyId ? `<@${group.deputyId}>` : ''}`;
+                await chatCh.send({ content: mentions, embeds: [embed], components: [row] });
+            }
 
-        const chatCh = guild.channels.cache.get(group.chatId);
-        if (chatCh) {
-            const mentions = `<@${group.leaderId}> ${group.deputyId ? `<@${group.deputyId}>` : ''}`;
-            await chatCh.send({ content: mentions, embeds: [embed], components: [row] });
+            return interaction.reply({ content: `تم إرسال طلب انضمامك إلى قروب ${groupName} بنجاح، سيتم الرد عليك قريبا.`, ephemeral: true });
         }
-
-        return interaction.reply({ content: `تم إرسال طلب انضمامك إلى قروب **${groupName}** بنجاح، سيتم الرد عليك قريباً.`, ephemeral: true });
     }
 });
 
